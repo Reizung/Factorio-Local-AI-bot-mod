@@ -105,7 +105,7 @@ function supply.resolve_center(_bot, params)
     end
   end
 
-  local anchor = params.anchor
+  local anchor = params.anchor or params.landmark
   if type(anchor) == "table" then
     local x = anchor.x or anchor[1]
     local y = anchor.y or anchor[2]
@@ -115,12 +115,33 @@ function supply.resolve_center(_bot, params)
   elseif type(anchor) == "string" then
     local raw = anchor:match("^%s*(.-)%s*$")
     local low = string.lower(raw)
-    if low == "near_player" or low:sub(1, 12) == "near_player:" then
+    local surf_name = (bot and bot.surface_name) or nil
+    if low == "ping" or low == "last_ping" or low:sub(1, 5) == "ping:" or low:sub(1, 10) == "last_ping:" then
+      local pname = nil
+      if low:sub(1, 5) == "ping:" then
+        pname = raw:sub(6):match("^%s*(.-)%s*$")
+      elseif low:sub(1, 10) == "last_ping:" then
+        pname = raw:sub(11):match("^%s*(.-)%s*$")
+      end
+      local lp = state.get_latest_ping(pname, surf_name)
+      if lp and lp.position then
+        return { x = lp.position.x, y = lp.position.y }
+      end
+    elseif low == "near_player" or low:sub(1, 12) == "near_player:" then
       local pname = (low:sub(1, 12) == "near_player:") and raw:sub(13) or params.player_name
       local pl = vehicles.find_player(pname)
       if pl and pl.valid and pl.connected then
         local ppos = (pl.character and pl.character.valid) and pl.character.position or pl.position
         return { x = ppos.x, y = ppos.y }
+      end
+    else
+      local lm_raw = (low:sub(1, 9) == "landmark:") and raw:sub(10) or raw
+      local norm_lm = state.normalize_id(lm_raw)
+      if norm_lm and type(storage.landmarks) == "table" and storage.landmarks[norm_lm] then
+        local entry = storage.landmarks[norm_lm]
+        if (not surf_name or entry.surface == surf_name) and entry.position then
+          return { x = entry.position.x, y = entry.position.y }
+        end
       end
     end
   elseif type(params.player_name) == "string" and params.player_name ~= "" then
@@ -1357,6 +1378,415 @@ function supply.tick_refuel_machines(bot, task, finish_fn)
   end
   task.state.excluded[entity_key(target, "burner")] = true
   task.state.target_entity = nil
+end
+
+-- 6. Safe backpack hygiene: dump_excess (strictly unfiltered chests) -----
+
+local PROTECTED_ITEM_TYPES = {
+  gun = true,
+  ammo = true,
+  armor = true,
+  capsule = true,
+  ["repair-tool"] = true,
+}
+
+local DEFAULT_JUNK_KEEP = {
+  ["wood"] = 0,
+  ["stone"] = 0,
+  ["iron-ore"] = 0,
+  ["copper-ore"] = 0,
+  ["uranium-ore"] = 0,
+  ["coal"] = 25,
+}
+
+--- Return true when item is personal combat/repair gear that dump_excess must never discard.
+function supply.is_protected_item(item_name)
+  local proto = prototypes.item[item_name]
+  if not proto then
+    return false
+  end
+  return PROTECTED_ITEM_TYPES[proto.type] == true
+end
+
+--- Return true ONLY when chest/container has no logistic or slot filters of any kind.
+function supply.is_unfiltered_dump_chest(entity, force)
+  if not (entity and entity.valid) then
+    return false
+  end
+  if force and entity.force ~= force then
+    return false
+  end
+  local etype = entity.type
+  if etype ~= "container" and etype ~= "logistic-container" then
+    return false
+  end
+  if etype == "logistic-container" then
+    local lmode = entity.prototype and entity.prototype.logistic_mode
+    if lmode ~= "storage" then
+      return false
+    end
+    local ok_sf, sf = pcall(function()
+      return entity.storage_filter
+    end)
+    if not ok_sf or sf ~= nil then
+      return false
+    end
+  end
+
+  local inv = entity.get_inventory(defines.inventory.chest)
+  if not (inv and inv.valid) then
+    return false
+  end
+  local ok_filt, is_filt = pcall(function()
+    return inv.is_filtered()
+  end)
+  if not ok_filt or is_filt == true then
+    return false
+  end
+  local ok_supp, supp_filt = pcall(function()
+    return inv.supports_filters()
+  end)
+  if ok_supp and supp_filt == true then
+    for i = 1, #inv do
+      local ok_slot, slot_filter = pcall(function()
+        return inv.get_filter(i)
+      end)
+      if not ok_slot or slot_filter ~= nil then
+        return false
+      end
+    end
+  end
+  return true
+end
+
+local function parse_custom_keep_map(raw_items)
+  if type(raw_items) ~= "table" then
+    return nil
+  end
+  local keep_map = {}
+  local any_entry = false
+  if #raw_items > 0 then
+    for _, v in ipairs(raw_items) do
+      if type(v) == "string" and v ~= "" then
+        local trimmed = v:match("^%s*(.-)%s*$")
+        if prototypes.item[trimmed] then
+          keep_map[trimmed] = 0
+          any_entry = true
+        end
+      end
+    end
+  else
+    for k, v in pairs(raw_items) do
+      if type(k) == "string" and prototypes.item[k] then
+        local keep = (v == true) and 0 or math.max(0, math.floor(tonumber(v) or 0))
+        keep_map[k] = keep
+        any_entry = true
+      end
+    end
+  end
+  return any_entry and keep_map or nil
+end
+
+local function compute_dump_surplus(main_inv, mode, custom_keep)
+  local surplus = {}
+  if not (main_inv and main_inv.valid) then
+    return surplus
+  end
+  local counts = {}
+  for _, st in ipairs(main_inv.get_contents()) do
+    if st.name and (st.count or 0) > 0 then
+      counts[st.name] = (counts[st.name] or 0) + st.count
+    end
+  end
+  local free_slots = main_inv.count_empty_stacks(false, false)
+
+  for _, name in ipairs(state.sorted_keys(counts)) do
+    if not supply.is_protected_item(name) then
+      local have = counts[name]
+      local dump_count = 0
+      if custom_keep ~= nil then
+        if custom_keep[name] ~= nil then
+          dump_count = math.max(0, have - custom_keep[name])
+        end
+      elseif mode == "all" then
+        dump_count = have
+      else
+        local keep = DEFAULT_JUNK_KEEP[name]
+        if keep ~= nil then
+          dump_count = math.max(0, have - keep)
+        elseif free_slots <= 10 then
+          local proto = prototypes.item[name]
+          local stack_size = (proto and proto.stack_size) or 50
+          dump_count = math.max(0, have - stack_size)
+        end
+      end
+      if dump_count > 0 then
+        surplus[name] = dump_count
+      end
+    end
+  end
+  return surplus
+end
+
+function supply.validate_dump_excess(bot, params)
+  local p = type(params) == "table" and params or {}
+  if not p.queue and bot.entity.vehicle ~= nil then
+    return nil, nil, { ok = false, error = "bot_in_vehicle" }
+  end
+
+  local mode = string.lower(tostring(p.mode or "junk"))
+  if mode ~= "junk" and mode ~= "all" then
+    return nil, nil, { ok = false, error = "invalid_mode", mode = mode }
+  end
+  local radius = clamp(p.radius, 48, 8, 128)
+  local custom_keep = parse_custom_keep_map(p.items)
+  local center = supply.resolve_center(bot, p)
+  local main_inv = bot.entity.get_main_inventory()
+  local initial_surplus = compute_dump_surplus(main_inv, mode, custom_keep)
+
+  return {
+    mode = mode,
+    burn_wood = (p.burn_wood ~= false),
+    radius = radius,
+    custom_keep = custom_keep,
+    center = center,
+  }, {
+    center = center,
+    remaining = initial_surplus,
+    initialized = false,
+    excluded_burners = {},
+    excluded_chests = {},
+    target_entity = nil,
+    target_kind = nil,
+    dumped_total = 0,
+    burned_wood = 0,
+    dumped_items = {},
+  }, nil
+end
+
+local function remaining_dump_total(remaining, main_inv)
+  local total = 0
+  for name, want in pairs(remaining or {}) do
+    local actual = (main_inv and main_inv.valid) and math.min(want, main_inv.get_item_count(name)) or 0
+    if actual > 0 then
+      total = total + actual
+    else
+      remaining[name] = nil
+    end
+  end
+  return total
+end
+
+local function find_wood_burner(surface, center, radius, bot_pos, force, excluded)
+  local ents = surface.find_entities_filtered({
+    position = center,
+    radius = radius,
+    type = { "furnace", "boiler" },
+    force = force,
+  })
+  local best = nil
+  local wood_proto = prototypes.item["wood"]
+  for _, ent in ipairs(ents) do
+    if ent.valid and not excluded[entity_key(ent, "burner")] then
+      local fuel_inv = ent.get_fuel_inventory()
+      local bp = ent.prototype and ent.prototype.burner_prototype
+      if fuel_inv and fuel_inv.valid and bp and wood_proto and is_fuel_compatible(wood_proto, bp) then
+        if fuel_inv.get_item_count() < 10 and fuel_inv.can_insert({ name = "wood", count = 1 }) then
+          if best == nil or entity_sort_less(ent, best, bot_pos) then
+            best = ent
+          end
+        end
+      end
+    end
+  end
+  return best
+end
+
+local function find_unfiltered_chest_for_surplus(surface, center, radius, bot_pos, force, excluded, remaining)
+  local ents = surface.find_entities_filtered({
+    position = center,
+    radius = radius,
+    type = { "container", "logistic-container" },
+    force = force,
+  })
+  local best = nil
+  for _, ent in ipairs(ents) do
+    if ent.valid and not excluded[entity_key(ent, "chest")] and supply.is_unfiltered_dump_chest(ent, force) then
+      local chest_inv = ent.get_inventory(defines.inventory.chest)
+      if chest_inv and chest_inv.valid then
+        local accepts_any = false
+        for item_name, _ in pairs(remaining) do
+          if chest_inv.can_insert({ name = item_name, count = 1 }) then
+            accepts_any = true
+            break
+          end
+        end
+        if accepts_any then
+          if best == nil or entity_sort_less(ent, best, bot_pos) then
+            best = ent
+          end
+        end
+      end
+    end
+  end
+  return best
+end
+
+function supply.tick_dump_excess(bot, task, finish_fn)
+  local entity = bot.entity
+  if entity.vehicle ~= nil then
+    finish(finish_fn, bot, "failed", "bot_in_vehicle")
+    return
+  end
+
+  local main_inv = entity.get_main_inventory()
+  if not (main_inv and main_inv.valid) then
+    finish(finish_fn, bot, "failed", "missing_inventory")
+    return
+  end
+
+  if not task.state.initialized then
+    task.state.initialized = true
+    if task.state.center == nil then
+      task.state.center = { x = entity.position.x, y = entity.position.y }
+    end
+    task.state.remaining = compute_dump_surplus(main_inv, task.params.mode, task.params.custom_keep)
+  end
+
+  local rem_total = remaining_dump_total(task.state.remaining, main_inv)
+  if rem_total <= 0 then
+    finish(finish_fn, bot, "completed", nil, {
+      dumped = task.state.dumped_total,
+      burned_wood = task.state.burned_wood,
+      items = task.state.dumped_items,
+    })
+    return
+  end
+
+  local target = task.state.target_entity
+  local kind = task.state.target_kind
+
+  if target and target.valid then
+    if kind == "burner" then
+      local wood_rem = task.state.remaining["wood"] or 0
+      local finv = target.get_fuel_inventory()
+      if wood_rem <= 0 or not (finv and finv.valid and finv.get_item_count() < 10 and finv.can_insert({ name = "wood", count = 1 })) then
+        target = nil
+        task.state.target_entity = nil
+        task.state.target_kind = nil
+      end
+    elseif kind == "chest" then
+      if not supply.is_unfiltered_dump_chest(target, entity.force) then
+        target = nil
+        task.state.target_entity = nil
+        task.state.target_kind = nil
+      end
+    end
+  else
+    target = nil
+    task.state.target_entity = nil
+    task.state.target_kind = nil
+  end
+
+  if not target then
+    if task.params.burn_wood and (task.state.remaining["wood"] or 0) > 0 then
+      target = find_wood_burner(
+        entity.surface,
+        task.state.center,
+        task.params.radius,
+        entity.position,
+        entity.force,
+        task.state.excluded_burners
+      )
+      if target then
+        kind = "burner"
+      end
+    end
+    if not target then
+      target = find_unfiltered_chest_for_surplus(
+        entity.surface,
+        task.state.center,
+        task.params.radius,
+        entity.position,
+        entity.force,
+        task.state.excluded_chests,
+        task.state.remaining
+      )
+      if target then
+        kind = "chest"
+      end
+    end
+    task.state.target_entity = target
+    task.state.target_kind = kind
+  end
+
+  if not target then
+    local status = (task.state.dumped_total > 0 or task.state.burned_wood > 0) and "completed_partial" or "failed"
+    finish(finish_fn, bot, status, "no_unfiltered_chest_available", {
+      dumped = task.state.dumped_total,
+      burned_wood = task.state.burned_wood,
+      items = task.state.dumped_items,
+      remaining = rem_total,
+    })
+    return
+  end
+
+  if movement.dist_to_bbox(entity.position, target.bounding_box) > 5.0 then
+    local st, _reason = movement.step(bot, target.position, 3.8)
+    if st == "failed" then
+      if kind == "burner" then
+        task.state.excluded_burners[entity_key(target, "burner")] = true
+      else
+        task.state.excluded_chests[entity_key(target, "chest")] = true
+      end
+      task.state.target_entity = nil
+      task.state.target_kind = nil
+    end
+    return
+  end
+
+  movement.clear(bot)
+  if kind == "burner" then
+    local finv = target.get_fuel_inventory()
+    local cur_fuel = (finv and finv.valid) and finv.get_item_count() or 10
+    local want = math.min(math.max(0, 10 - cur_fuel), task.state.remaining["wood"] or 0, main_inv.get_item_count("wood"))
+    local moved = transfer_named_items(main_inv, finv, "wood", want)
+    if moved > 0 then
+      task.state.burned_wood = task.state.burned_wood + moved
+      task.state.remaining["wood"] = math.max(0, (task.state.remaining["wood"] or 0) - moved)
+      if task.state.remaining["wood"] == 0 then
+        task.state.remaining["wood"] = nil
+      end
+    end
+    task.state.excluded_burners[entity_key(target, "burner")] = true
+    task.state.target_entity = nil
+    task.state.target_kind = nil
+  else
+    local chest_inv = target.get_inventory(defines.inventory.chest)
+    for _, item_name in ipairs(state.sorted_keys(task.state.remaining)) do
+      local want = math.min(task.state.remaining[item_name] or 0, main_inv.get_item_count(item_name))
+      if want > 0 then
+        local moved = transfer_named_items(main_inv, chest_inv, item_name, want)
+        if moved > 0 then
+          task.state.dumped_total = task.state.dumped_total + moved
+          task.state.dumped_items[item_name] = (task.state.dumped_items[item_name] or 0) + moved
+          local left = (task.state.remaining[item_name] or 0) - moved
+          task.state.remaining[item_name] = (left > 0) and left or nil
+        end
+      end
+    end
+    task.state.excluded_chests[entity_key(target, "chest")] = true
+    task.state.target_entity = nil
+    task.state.target_kind = nil
+  end
+
+  if remaining_dump_total(task.state.remaining, main_inv) <= 0 then
+    finish(finish_fn, bot, "completed", nil, {
+      dumped = task.state.dumped_total,
+      burned_wood = task.state.burned_wood,
+      items = task.state.dumped_items,
+    })
+  end
 end
 
 return supply

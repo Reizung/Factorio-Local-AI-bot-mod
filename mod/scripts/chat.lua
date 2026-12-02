@@ -60,10 +60,89 @@ function chat.detect_addressed_bots(message)
   return matched
 end
 
---- Record a player chat entry in storage.chat_queue with addressing metadata.
-function chat.record_message(tick, player_index, player_name, position, message)
+--- Parse the first Factorio [gps=x,y] or [gps=x,y,surface] tag inside a chat message.
+function chat.parse_gps_tag(message)
+  if type(message) ~= "string" or message == "" then
+    return nil
+  end
+  local body = message:match("%[gps=([^%]]+)%]")
+  if not body then
+    return nil
+  end
+  local sx, sy, rest = body:match("^%s*(-?%d+%.?%d*)%s*,%s*(-?%d+%.?%d*)%s*(.*)$")
+  local x = tonumber(sx)
+  local y = tonumber(sy)
+  if not x or not y then
+    return nil
+  end
+  local surface_name = nil
+  if type(rest) == "string" and rest ~= "" then
+    local maybe_surf = rest:match("^,%s*([^,%s]+)")
+    if maybe_surf and maybe_surf ~= "" and game.surfaces[maybe_surf] then
+      surface_name = maybe_surf
+    end
+  end
+  return {
+    position = { x = x, y = y },
+    surface = surface_name,
+  }
+end
+
+--- Record a player map ping inside storage.player_pings and storage.last_ping.
+function chat.record_ping(player_index, player_name, position, surface_name, tick)
+  state.ensure()
+  if type(position) ~= "table" then
+    return nil
+  end
+  local rounded = state.round_pos(position)
+  if not rounded then
+    return nil
+  end
+  local entry = {
+    player_index = tonumber(player_index) or 1,
+    player_name = player_name or "Player",
+    position = rounded,
+    surface = surface_name or "nauvis",
+    tick = tick or game.tick,
+  }
+  storage.player_pings[entry.player_index] = entry
+  storage.last_ping = entry
+  return entry
+end
+
+--- Record a player chat entry in storage.chat_queue with addressing and ping metadata.
+function chat.record_message(tick, player_index, player_name, position, message, surface_name)
+  state.ensure()
   local id = storage.next_chat_id
   storage.next_chat_id = id + 1
+
+  local msg_text = message or ""
+  local surf = surface_name or "nauvis"
+  local parsed_gps = chat.parse_gps_tag(msg_text)
+  local ping_pos = nil
+  local last_ping_info = nil
+
+  if parsed_gps then
+    local recorded = chat.record_ping(
+      player_index,
+      player_name,
+      parsed_gps.position,
+      parsed_gps.surface or surf,
+      tick
+    )
+    if recorded then
+      ping_pos = recorded.position
+    end
+  else
+    local lp = state.get_latest_ping(player_index, nil, 18000)
+    if lp then
+      last_ping_info = {
+        position = lp.position,
+        surface = lp.surface,
+        age_ticks = math.max(0, (tick or game.tick) - (lp.tick or 0)),
+      }
+    end
+  end
 
   local entry = {
     id = id,
@@ -71,8 +150,10 @@ function chat.record_message(tick, player_index, player_name, position, message)
     player_index = player_index,
     player_name = player_name,
     position = position,
-    message = message or "",
-    addressed_bots = chat.detect_addressed_bots(message),
+    ping_position = ping_pos,
+    last_ping = last_ping_info,
+    message = msg_text,
+    addressed_bots = chat.detect_addressed_bots(msg_text),
   }
 
   storage.chat_queue[#storage.chat_queue + 1] = entry
@@ -95,15 +176,35 @@ function chat.on_console_chat(event)
   end
 
   local pos = nil
+  local surf_name = (player.surface and player.surface.valid) and player.surface.name or "nauvis"
   if player.connected then
     if player.character and player.character.valid then
       pos = state.round_pos(player.character.position)
+      surf_name = player.character.surface.name
     else
       pos = state.round_pos(player.position)
     end
   end
 
-  chat.record_message(event.tick, event.player_index, player.name, pos, event.message or "")
+  chat.record_message(event.tick, event.player_index, player.name, pos, event.message or "", surf_name)
+end
+
+--- Handle defines.events.on_player_clicked_gps_tag.
+function chat.on_player_clicked_gps_tag(event)
+  if not event or event.player_index == nil or type(event.position) ~= "table" then
+    return
+  end
+  local player = game.get_player(event.player_index)
+  local pname = (player and player.valid) and player.name or ("Player" .. tostring(event.player_index))
+  local surface_name = "nauvis"
+  if type(event.surface) == "string" and event.surface ~= "" then
+    surface_name = event.surface
+  elseif event.surface and event.surface.valid then
+    surface_name = event.surface.name
+  elseif player and player.valid and player.surface and player.surface.valid then
+    surface_name = player.surface.name
+  end
+  chat.record_ping(event.player_index, pname, event.position, surface_name, event.tick or game.tick)
 end
 
 --- Admin/RCON test hook to simulate a player chat message deterministically.
@@ -128,7 +229,7 @@ function chat.simulate_player_chat(params)
     pos = state.round_pos(params.position)
   end
 
-  local entry = chat.record_message(game.tick, pindex, pname, pos, params.message)
+  local entry = chat.record_message(game.tick, pindex, pname, pos, params.message, params.surface)
   return {
     ok = true,
     entry = entry,

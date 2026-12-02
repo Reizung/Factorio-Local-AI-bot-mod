@@ -10,7 +10,7 @@ from bridge.ollama import ChatResponse, ToolCall
 
 
 def _parse_sender_prompt(content: str) -> tuple[str, tuple[float, float] | None, str]:
-    sender = "Spelare"
+    sender = "Player"
     sender_pos: tuple[float, float] | None = None
     message = content
 
@@ -33,12 +33,23 @@ def _parse_sender_prompt(content: str) -> tuple[str, tuple[float, float] | None,
     return sender, sender_pos, message
 
 
+def _parse_ping_pos(content: str) -> tuple[float, float] | None:
+    m = re.search(
+        r"^(?:PingPos|LastPingPos):\s*\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)",
+        content,
+        re.MULTILINE,
+    )
+    if m:
+        return (float(m.group(1)), float(m.group(2)))
+    return None
+
+
 def _parse_count_and_target(text: str, verbs: tuple[str, ...]) -> tuple[int, str] | None:
     verb_pat = "|".join(re.escape(v) for v in verbs)
-    m1 = re.search(rf"(?:{verb_pat})\s+(\d+)\s+([a-zA-Z0-9_-]+)", text, re.IGNORECASE)
+    m1 = re.search(rf"\b(?:{verb_pat})\b\s+(\d+)\s+([a-zA-Z0-9_-]+)", text, re.IGNORECASE)
     if m1:
         return int(m1.group(1)), m1.group(2).lower()
-    m2 = re.search(rf"(?:{verb_pat})\s+([a-zA-Z0-9_-]+)(?:\s+(\d+))?", text, re.IGNORECASE)
+    m2 = re.search(rf"\b(?:{verb_pat})\b\s+([a-zA-Z0-9_-]+)(?:\s+(\d+))?", text, re.IGNORECASE)
     if m2:
         cnt = int(m2.group(2)) if m2.group(2) else 1
         return cnt, m2.group(1).lower()
@@ -97,7 +108,10 @@ class MockLLMClient:
                     return ChatResponse(content="", tool_calls=[tc], raw={"mock": "autonomous_action"})
             return ChatResponse(content="", tool_calls=[], raw={"mock": "autonomous_idle"})
 
-        sender, sender_pos, msg = _parse_sender_prompt(content)
+        sender, sender_pos, raw_msg = _parse_sender_prompt(content)
+        ping_pos = _parse_ping_pos(content)
+        msg = re.sub(r"\[gps=[^\]]+\]", " ", raw_msg, flags=re.IGNORECASE).strip()
+        target_pos = ping_pos or sender_pos
         low = msg.lower()
 
         if re.search(r"\b(stop|stopp|stanna|avbryt)\b", low):
@@ -222,6 +236,26 @@ class MockLLMClient:
                 tool_calls=[ToolCall("get_factory_summary", {})],
                 raw={"mock": "get_factory_summary"},
             )
+
+        if any(k in low for k in ("gruvutpost", "utpost", "mining outpost", "outpost", "build_outpost")):
+            o_args: dict[str, Any] = {
+                "include_smelting": (
+                    "smält" in low or "smelt" in low or "ugn" in low or "furnace" in low or ("utan smält" not in low and "no smelt" not in low)
+                ),
+                "include_chests": ("utan kist" not in low and "no chest" not in low),
+                "include_defense": any(w in low for w in ("försvar", "turret", "kanon", "defense", "defend", "murar", "wall")),
+            }
+            if ping_pos is not None:
+                o_args["anchor"] = "ping"
+            if any(w in low for w in ("elugn", "electric")):
+                o_args["tier"] = "electric"
+            elif any(w in low for w in ("bränn", "burner", "kolugn")):
+                o_args["tier"] = "burner"
+            if any(w in low for w in ("liten", "litet", "small")):
+                o_args["size"] = "small"
+            elif any(w in low for w in ("stor", "stort", "large")):
+                o_args["size"] = "large"
+            return ChatResponse(content="", tool_calls=[ToolCall("build_outpost", o_args)], raw={"mock": "build_outpost"})
 
         m_mod = re.search(
             r"(?:bygg modul|build_module|build module)\s+([a-zA-Z0-9_]+)(?:\s+(\d+))?",
@@ -439,6 +473,109 @@ class MockLLMClient:
                     raw={"mock": "set_plan"},
                 )
 
+        m_lm_set = re.search(r"\b(?:spara plats|save landmark|set landmark|set_landmark)\s+([a-zA-Z0-9_-]+)", msg, re.IGNORECASE)
+        if m_lm_set:
+            lm_args: dict[str, Any] = {"landmark_name": m_lm_set.group(1)}
+            if sender_pos is not None:
+                lm_args["x"] = sender_pos[0]
+                lm_args["y"] = sender_pos[1]
+            return ChatResponse(content="", tool_calls=[ToolCall("set_landmark", lm_args)], raw={"mock": "set_landmark"})
+
+        if any(k in low for k in ("lista platser", "list landmarks", "list_landmarks")):
+            return ChatResponse(content="", tool_calls=[ToolCall("list_landmarks", {})], raw={"mock": "list_landmarks"})
+
+        m_lm_del = re.search(r"\b(?:ta bort plats|delete landmark|delete_landmark)\s+([a-zA-Z0-9_-]+)", msg, re.IGNORECASE)
+        if m_lm_del:
+            return ChatResponse(
+                content="",
+                tool_calls=[ToolCall("delete_landmark", {"landmark_name": m_lm_del.group(1)})],
+                raw={"mock": "delete_landmark"},
+            )
+
+        m_belt = re.search(
+            r"\b(?:dra band|connect belts|connect_belts)\s+(?:från|from)\s+([a-zA-Z0-9_:-]+)\s+(?:till|to)\s+([a-zA-Z0-9_:-]+)",
+            msg,
+            re.IGNORECASE,
+        )
+        if m_belt:
+            return ChatResponse(
+                content="",
+                tool_calls=[ToolCall("connect_belts", {"from": m_belt.group(1), "to": m_belt.group(2)})],
+                raw={"mock": "connect_belts"},
+            )
+
+        m_pwr = re.search(
+            r"\b(?:dra el|extend power|extend_power)\s+(?:från|from)\s+([a-zA-Z0-9_:-]+)\s+(?:till|to)\s+([a-zA-Z0-9_:-]+)",
+            msg,
+            re.IGNORECASE,
+        )
+        if m_pwr:
+            return ChatResponse(
+                content="",
+                tool_calls=[ToolCall("extend_power", {"from": m_pwr.group(1), "to": m_pwr.group(2)})],
+                raw={"mock": "extend_power"},
+            )
+
+        m_pipe = re.search(
+            r"\b(?:dra rör|connect pipes|connect_pipes)\s+(?:från|from)\s+([a-zA-Z0-9_:-]+)\s+(?:till|to)\s+([a-zA-Z0-9_:-]+)",
+            msg,
+            re.IGNORECASE,
+        )
+        if m_pipe:
+            return ChatResponse(
+                content="",
+                tool_calls=[ToolCall("connect_pipes", {"from": m_pipe.group(1), "to": m_pipe.group(2)})],
+                raw={"mock": "connect_pipes"},
+            )
+
+        if any(k in low for k in ("reparera", "repair and rebuild", "repair_and_rebuild", "repair base")):
+            r_args: dict[str, Any] = {}
+            if sender_pos is not None:
+                r_args["x"] = sender_pos[0]
+                r_args["y"] = sender_pos[1]
+            return ChatResponse(content="", tool_calls=[ToolCall("repair_and_rebuild", r_args)], raw={"mock": "repair_and_rebuild"})
+
+        if any(k in low for k in ("befäst", "bygg turrets", "fortify area", "fortify_area", "fortify")):
+            f_args: dict[str, Any] = {"turret_count": 2}
+            if sender_pos is not None:
+                f_args["x"] = sender_pos[0]
+                f_args["y"] = sender_pos[1]
+            return ChatResponse(content="", tool_calls=[ToolCall("fortify_area", f_args)], raw={"mock": "fortify_area"})
+
+        m_res = re.search(r"\b(?:forska|research|set_research)\s+([a-zA-Z0-9_-]+)", msg, re.IGNORECASE)
+        if m_res:
+            return ChatResponse(
+                content="",
+                tool_calls=[ToolCall("set_research", {"technology": m_res.group(1).lower()})],
+                raw={"mock": "set_research"},
+            )
+
+        if any(k in low for k in ("fyll labb", "supply labs", "supply_labs", "feed labs")):
+            return ChatResponse(content="", tool_calls=[ToolCall("supply_labs", {})], raw={"mock": "supply_labs"})
+
+        if any(k in low for k in ("dumpa skräp", "töm ryggsäck", "dump junk", "dump excess", "dump_excess", "empty backpack")):
+            return ChatResponse(content="", tool_calls=[ToolCall("dump_excess", {})], raw={"mock": "dump_excess"})
+
+        if any(k in low for k in ("uppgradera", "upgrade area", "upgrade_area", "upgrade")):
+            u_args: dict[str, Any] = {}
+            if target_pos is not None:
+                u_args["x"] = target_pos[0]
+                u_args["y"] = target_pos[1]
+            return ChatResponse(content="", tool_calls=[ToolCall("upgrade_area", u_args)], raw={"mock": "upgrade_area"})
+
+        if any(k in low for k in ("patrullera", "patrull", "patrol landmarks", "patrol_landmarks", "patrol")):
+            return ChatResponse(content="", tool_calls=[ToolCall("patrol_landmarks", {})], raw={"mock": "patrol_landmarks"})
+
+        if any(k in low for k in ("hämta lik", "hämta utrustning", "recover corpse", "recover_corpse")):
+            return ChatResponse(content="", tool_calls=[ToolCall("recover_corpse", {})], raw={"mock": "recover_corpse"})
+
+        if ("kom hit" in low or "gå hit" in low or "go here" in low or "here" == low or "här" == low) and ping_pos is not None:
+            return ChatResponse(
+                content="",
+                tool_calls=[ToolCall("move_to", {"x": ping_pos[0], "y": ping_pos[1]})],
+                raw={"mock": "move_to_ping"},
+            )
+
         if any(k in low for k in ("status", "var är du", "where are you", "get_state")):
             return ChatResponse(
                 content="",
@@ -495,6 +632,8 @@ class MockLLMClient:
             reply = f"Switching mode to {res.get('mode', 'unknown')}."
         elif tool_name == "build_module":
             reply = f"Building module {res.get('module_type', 'factory')} ({res.get('entity_count', '?')} entities)."
+        elif tool_name == "build_outpost":
+            reply = f"Establishing mining outpost at {res.get('landmark', 'target')} ({res.get('entity_count', '?')} entities)."
         elif tool_name == "transfer_items":
             reply = "Moving the items now."
         elif tool_name == "equip_gear":
@@ -532,6 +671,35 @@ class MockLLMClient:
             reply = "Cancelled the material request."
         elif tool_name == "get_team_status":
             reply = f"The team has {res.get('open_count', 0)} open requests."
+        elif tool_name == "connect_belts":
+            reply = f"Routing transport belts ({res.get('entity_count', '?')} segments)."
+        elif tool_name == "extend_power":
+            reply = f"Extending electric pole chain ({res.get('entity_count', '?')} poles)."
+        elif tool_name == "connect_pipes":
+            reply = f"Routing pipe line ({res.get('entity_count', '?')} segments)."
+        elif tool_name == "repair_and_rebuild":
+            reply = "Scanning and repairing/rebuilding damaged factory structures."
+        elif tool_name == "fortify_area":
+            reply = "Fortifying area with gun turrets and ammunition."
+        elif tool_name == "set_research":
+            reply = f"Started research: {res.get('current_research') or res.get('technology', '?')}."
+        elif tool_name == "supply_labs":
+            reply = "Fetching science packs to load nearby research labs."
+        elif tool_name == "dump_excess":
+            reply = "Dumping excess items into the nearest unfiltered chest."
+        elif tool_name == "upgrade_area":
+            reply = "Upgrading nearby structures to the next tier."
+        elif tool_name == "patrol_landmarks":
+            reply = "Starting security patrol between base landmarks."
+        elif tool_name == "recover_corpse":
+            reply = "Heading out to recover dropped corpse equipment."
+        elif tool_name == "set_landmark":
+            lm = res.get("landmark") or {}
+            reply = f"Saved landmark '{lm.get('name', '?')}'."
+        elif tool_name == "list_landmarks":
+            reply = f"There are {res.get('count', 0)} saved base landmarks."
+        elif tool_name == "delete_landmark":
+            reply = f"Deleted landmark '{res.get('deleted', '?')}'."
         elif tool_name == "set_plan":
             plan_obj = res.get("plan") or {}
             reply = f"Set active plan: {plan_obj.get('goal', 'unknown')}."

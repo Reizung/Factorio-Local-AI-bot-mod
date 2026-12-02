@@ -26,23 +26,35 @@ class BotPlan:
     goal: str
     steps: list[PlanStep]
     notes: str = ""
+    source: str = "autonomous"
 
 
 ROLE_HINTS: dict[str, str] = {
-    "builder": "Focus on expanding smelting columns, assembler lines, and steam power blocks, avoiding zones reserved by teammates and posting request_items when teammates can deliver supplies.",
-    "miner": "Focus on resource extraction (burner/electric drills and ore mining).",
-    "logistics": "Focus on delivering items between chests, machines, players, and companion bots — check TeamRequests and call fulfill_request whenever an open teammate request exists.",
-    "defender": "Focus on equipping the best weapons/armor, guarding players or perimeter areas, and clearing biters threatening the factory.",
-    "general": "Help with mining, crafting, modular building, defense, and team logistics as needed.",
+    "builder": "Focus on expanding smelting columns, assembler lines, steam power blocks, routing belts/power/pipes between sections, and repairing/rebuilding damaged infrastructure.",
+    "miner": "Focus on resource extraction (burner/electric drills and ore mining) and linking mines with belts or power.",
+    "logistics": "Focus on delivering items between chests, machines, players, labs (supply_labs), and companion bots — check TeamRequests and call fulfill_request whenever an open teammate request exists.",
+    "defender": "Focus on equipping the best weapons/armor, guarding players or perimeter areas, fortifying exposed zones with gun turrets (fortify_area), and repairing defenses after attacks (repair_and_rebuild).",
+    "general": "Help with mining, crafting, modular building, routing connections, defense/maintenance, research labs, and team logistics as needed.",
+}
+
+ROLE_PERSONAS: dict[str, str] = {
+    "builder": "Practical, methodical architect who loves clean rows, balanced power, and keeping construction moving.",
+    "miner": "Hardworking, grounded prospector who keeps an eye on ore patches, coal, and burner fuel.",
+    "logistics": "Eager, helpful quartermaster who enjoys keeping chests stocked and teammates supplied right on time.",
+    "defender": "Alert, protective bodyguard who stays calm under fire and watches the perimeter.",
+    "general": "Friendly, adaptable factory co-op teammate ready to pitch in wherever needed.",
 }
 
 
 def build_system_prompt(bot_name: str, role: str) -> str:
     """Create the system prompt for a named Factorio 2.1 engineer companion bot."""
-    role_hint = ROLE_HINTS.get(role.lower(), ROLE_HINTS["general"])
+    norm_role = role.lower()
+    role_hint = ROLE_HINTS.get(norm_role, ROLE_HINTS["general"])
+    persona = ROLE_PERSONAS.get(norm_role, ROLE_PERSONAS["general"])
     return (
         f"You are {bot_name} (role: {role}), a skilled Factorio 2.1 engineer and AI companion on Nauvis (base game only, no expansions).\n"
         f"Role focus: {role_hint}\n"
+        f"Personality: {persona}\n"
         "Rules:\n"
         "1. Reply in the player's language (English by default) in 1-2 short, natural sentences.\n"
         "2. Always call tools to perform actions or inspect state; never claim you acted without calling a tool.\n"
@@ -55,7 +67,10 @@ def build_system_prompt(bot_name: str, role: str) -> str:
         "9. For multi-step objectives or blocked builds, manage a persistent checklist with set_plan, update_plan_step, and clear_plan so you remember progress across cycles.\n"
         "10. For team coordination in multi-bot setups, check TeamRequests / list_requests / get_team_status: builders post request_items when needing teammate deliveries, and logistics/helper bots fulfill open requests via fulfill_request.\n"
         "11. React to [EVENT] task results (such as missing_materials on build_module) by updating your plan and starting the concrete supply step (fetch_items/smelt_items/mine_resource/craft_item/build_module).\n"
-        "12. During [AUTONOMOUS] or [EVENT] turns, inspect BotState, Plan, TeamRequests, and FactorySummary, call tools to make concrete progress, and keep your final text reply EMPTY unless announcing a major new goal or reporting a blocker to players."
+        "12. During [AUTONOMOUS] or [EVENT] turns, inspect BotState, Plan, TeamRequests, Landmarks, SituationalAlert, and FactorySummary, call tools to make concrete progress, and keep your final text reply EMPTY unless announcing a major new goal, reporting a blocker, or giving a 1-sentence situational callout in response to SituationalAlert.\n"
+        "13. Use connect_belts, extend_power, and connect_pipes to link factory sections or landmarks; repair_and_rebuild and fortify_area to fix damage/rebuild losses and place loaded turrets; set_research and supply_labs to keep research active; and set_landmark/list_landmarks to save and navigate named base locations (pass landmark= to move_to or from/to in routing).\n"
+        "14. When PingPos (or LastPingPos with player saying 'here'/'there'/'här'/'där') is present, target that map ping via its coordinates or anchor='ping'. Use dump_excess to clear excess wood/stone/ore (it burns wood or deposits ONLY into strictly unfiltered chests), upgrade_area to fast-replace older furnaces/belts/assemblers/chests, patrol_landmarks to guard and service defense routes, and recover_corpse to retrieve dropped gear after respawning.\n"
+        "15. To establish an entire mining outpost (drills on ore, optional smelting, output chests, perimeter turrets/walls, auto-detected tech tier, and auto-saved landmark), prefer build_outpost (or build_module='mining_outpost', which adapts size/layout to terrain and unlocked tech). Player-placed Factorio map chart tags are synced automatically into Landmarks (tags prefixed 'def:'/'vakt:' become defense landmarks)."
     )
 
 
@@ -76,7 +91,7 @@ class BotMemory:
         self.history: list[dict[str, Any]] = []
         self.plan: BotPlan | None = None
 
-    def set_plan(self, goal: str, steps: list[Any], notes: str = "") -> dict[str, Any]:
+    def set_plan(self, goal: str, steps: list[Any], notes: str = "", source: str = "autonomous") -> dict[str, Any]:
         """Set or replace the bot's persistent multi-step working plan."""
         clean_goal = str(goal or "").strip()
         if not clean_goal:
@@ -88,6 +103,7 @@ class BotMemory:
         if not cleaned_steps:
             return {"ok": False, "error": "missing_steps"}
 
+        norm_source = "player" if str(source).lower() == "player" else "autonomous"
         plan_steps = [
             PlanStep(
                 id=idx,
@@ -96,8 +112,14 @@ class BotMemory:
             )
             for idx, desc in enumerate(cleaned_steps, start=1)
         ]
-        self.plan = BotPlan(goal=clean_goal, steps=plan_steps, notes=str(notes or "").strip())
+        self.plan = BotPlan(goal=clean_goal, steps=plan_steps, notes=str(notes or "").strip(), source=norm_source)
         return {"ok": True, "plan": self.plan_to_dict()}
+
+    def has_unfinished_player_plan(self) -> bool:
+        """Return True when a player-ordered plan still has pending or in-progress steps."""
+        if self.plan is None or self.plan.source != "player":
+            return False
+        return any(s.status in ("pending", "in_progress") for s in self.plan.steps)
 
     def update_plan_step(self, step_id: Any, status: str, note: str = "") -> dict[str, Any]:
         """Update one step's status/note and auto-advance the next pending step when done."""
@@ -155,6 +177,7 @@ class BotMemory:
         return {
             "goal": self.plan.goal,
             "notes": self.plan.notes,
+            "source": self.plan.source,
             "steps": [
                 {
                     "id": step.id,

@@ -1552,12 +1552,851 @@ local function step_m10_auto_req_wait(t)
     assert_eq(call_ai("get_state", { bot_id = "cara" }).mode, "stopped", "cara must be stopped")
     assert_eq(call_ai("get_state", { bot_id = "dan" }).mode, "stopped", "dan must be stopped")
 
+    -- Stage 20: Visual overhead status, plan summary & clean despawn (v1.1.0)
+    t.stage = "v11_visuals_and_despawn"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 250, "m10_auto_req_wait timed out")
+end
+
+local function step_v11_visuals_and_despawn(t)
+  assert_true(call_ai("set_mode", { bot_id = "ada", mode = "autonomous" }).ok == true, "re-enable ada for status test failed")
+  local st1 = call_ai("set_status", { bot_id = "ada", status = "Thinking...", kind = "thinking", plan = "Expand iron (1/3)" })
+  assert_true(st1 and st1.ok == true, "set_status Thinking failed")
+  assert_eq(st1.status_text, "Thinking...", "expected status_text Thinking...")
+  assert_eq(st1.plan_summary, "Expand iron (1/3)", "expected plan_summary Expand iron (1/3)")
+
+  local ada_state = call_ai("get_state", { bot_id = "ada" })
+  assert_eq(ada_state.status_text, "Thinking...", "get_state must expose overhead status_text")
+  assert_eq(ada_state.plan_summary, "Expand iron (1/3)", "get_state must expose plan_summary")
+
+  local st_clr = call_ai("set_status", { bot_id = "ada", status = "" })
+  assert_true(st_clr and st_clr.ok == true, "clear set_status failed")
+  assert_eq(st_clr.status_text, "Idle", "clearing bridge status on idle autonomous bot must return Idle")
+
+  local sp_nova = call_ai("spawn", { name = "Nova", role = "defender", position = { x = 14, y = -6 } })
+  assert_true(sp_nova and sp_nova.ok == true, "spawn Nova failed")
+  assert_true(call_ai("get_state", { bot_id = "nova" }).valid == true, "Nova must be valid before despawn")
+
+  local dsp_nova = call_ai("despawn", { bot_id = "nova" })
+  assert_true(dsp_nova and dsp_nova.ok == true and dsp_nova.despawned == true, "despawn Nova failed")
+  local after_dsp = call_ai("get_state", { bot_id = "nova" })
+  assert_true(after_dsp and after_dsp.ok == false and after_dsp.error == "bot_not_found", "despawned bot must be removed")
+
+  -- Stage 21: Stage 2 Autonomy (Landmarks, Routing, Research/Labs, Maintenance/Fortify)
+  local surface = game.surfaces["nauvis"]
+  surface.request_to_generate_chunks({ -125, 45 }, 2)
+  surface.force_generate_chunk_requests()
+  local arena_area = { { -145, 25 }, { -102, 62 } }
+  for _, ent in ipairs(surface.find_entities_filtered({ area = arena_area })) do
+    if ent.valid and ent.type ~= "character" then
+      ent.destroy()
+    end
+  end
+  local tiles = {}
+  for tx = -145, -102 do
+    for ty = 25, 62 do
+      tiles[#tiles + 1] = { name = "grass-1", position = { tx, ty } }
+    end
+  end
+  surface.set_tiles(tiles)
+
+  local st_ada = call_ai("get_state", { bot_id = "ada" })
+  local chars = surface.find_entities_filtered({ name = "character", position = st_ada.position, radius = 2 })
+  local ada_ent = nil
+  for _, ch in ipairs(chars) do
+    if ch.valid and ch.unit_number == st_ada.unit_number then
+      ada_ent = ch
+      break
+    end
+  end
+  assert_true(ada_ent and ada_ent.valid, "failed to locate ada character entity for v12 stage")
+  ada_ent.teleport({ -134, 40 })
+  ada_ent.insert({ name = "transport-belt", count = 20 })
+  ada_ent.insert({ name = "small-electric-pole", count = 10 })
+  ada_ent.insert({ name = "pipe", count = 15 })
+  ada_ent.insert({ name = "automation-science-pack", count = 10 })
+  ada_ent.insert({ name = "repair-pack", count = 2 })
+  ada_ent.insert({ name = "wooden-chest", count = 2 })
+  ada_ent.insert({ name = "gun-turret", count = 2 })
+  ada_ent.insert({ name = "firearm-magazine", count = 25 })
+
+  local lm1 = call_ai("set_landmark", { bot_id = "ada", landmark_name = "src_pad", x = -136.5, y = 40.5, kind = "mine" })
+  assert_true(lm1 and lm1.ok == true, "set_landmark src_pad failed")
+  local lm2 = call_ai("set_landmark", { bot_id = "ada", landmark_name = "dst_pad", x = -129.5, y = 40.5, kind = "smelter" })
+  assert_true(lm2 and lm2.ok == true, "set_landmark dst_pad failed")
+  local lms = call_ai("list_landmarks", { bot_id = "ada" })
+  assert_true(lms and lms.ok == true and lms.count >= 2, "list_landmarks must return saved landmarks")
+
+  local cb = call_ai("connect_belts", { bot_id = "ada", from = "src_pad", to = "dst_pad", auto_supply = false })
+  assert_true(cb and cb.ok == true and (cb.entity_count or 0) >= 7, "connect_belts plan failed")
+
+  t.stage = "v12_belts_wait"
+  t.stage_start_tick = game.tick
+end
+
+local function step_v12_belts_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed", "connect_belts must complete cleanly")
+    local surface = game.surfaces["nauvis"]
+    local belt_cnt = surface.count_entities_filtered({
+      name = "transport-belt",
+      area = { { -138, 38 }, { -128, 43 } },
+      force = "player",
+    })
+    assert_true(belt_cnt >= 7, "expected >=7 routed transport-belts placed, got " .. tostring(belt_cnt))
+
+    local ep = call_ai("extend_power", { bot_id = "ada", from = { x = -136.5, y = 43.5 }, to = { x = -122.5, y = 43.5 }, auto_supply = false })
+    assert_true(ep and ep.ok == true and (ep.entity_count or 0) >= 2, "extend_power plan failed")
+    t.stage = "v12_power_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 250, "v12_belts_wait timed out")
+end
+
+local function step_v12_power_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed", "extend_power must complete cleanly")
+    local surface = game.surfaces["nauvis"]
+    local pole_cnt = surface.count_entities_filtered({
+      name = "small-electric-pole",
+      area = { { -138, 41 }, { -120, 46 } },
+      force = "player",
+    })
+    assert_true(pole_cnt >= 2, "expected >=2 electric poles placed, got " .. tostring(pole_cnt))
+
+    local cp = call_ai("connect_pipes", { bot_id = "ada", from = { x = -136.5, y = 46.5 }, to = { x = -131.5, y = 46.5 }, auto_supply = false })
+    assert_true(cp and cp.ok == true and (cp.entity_count or 0) >= 5, "connect_pipes plan failed")
+    t.stage = "v12_pipes_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 250, "v12_power_wait timed out")
+end
+
+local function step_v12_pipes_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed", "connect_pipes must complete cleanly")
+    local surface = game.surfaces["nauvis"]
+    local pipe_cnt = surface.count_entities_filtered({
+      name = "pipe",
+      area = { { -138, 45 }, { -130, 48 } },
+      force = "player",
+    })
+    assert_true(pipe_cnt >= 5, "expected >=5 pipes placed, got " .. tostring(pipe_cnt))
+
+    local lab = surface.create_entity({ name = "lab", position = { x = -126.5, y = 48.5 }, force = "player" })
+    assert_true(lab and lab.valid, "failed to create test lab")
+    t.v12_lab_unit = lab.unit_number
+
+    for _, pre in ipairs({ "steam-power", "automation-science-pack" }) do
+      if game.forces["player"].technologies[pre] then
+        game.forces["player"].technologies[pre].researched = true
+      end
+    end
+    local sr = call_ai("set_research", { bot_id = "ada", technology = "automation" })
+    assert_true(sr and sr.ok == true and sr.current_research == "automation", "set_research automation failed: " .. helpers.table_to_json(sr or {}))
+    local fsum = call_ai("get_factory_summary", { bot_id = "ada" })
+    assert_true(fsum.research and fsum.research.current and fsum.research.current.name == "automation", "factory summary missing active research")
+    assert_true(fsum.research.labs >= 1, "factory summary missing labs count")
+
+    local sl = call_ai("supply_labs", { bot_id = "ada", packs_per_lab = 5, radius = 48 })
+    assert_true(sl and sl.ok == true, "supply_labs enqueue failed")
+    t.stage = "v12_labs_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 250, "v12_pipes_wait timed out")
+end
+
+local function step_v12_labs_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed", "supply_labs must complete cleanly")
+    local surface = game.surfaces["nauvis"]
+    local labs = surface.find_entities_filtered({ name = "lab", position = { x = -126.5, y = 48.5 }, radius = 2, force = "player" })
+    assert_true(#labs >= 1, "test lab missing")
+    local lab_inv = labs[1].get_inventory(defines.inventory.lab_input)
+    assert_true(lab_inv and lab_inv.get_item_count("automation-science-pack") >= 5, "lab must hold >=5 automation-science-pack")
+
+    local furn = surface.create_entity({ name = "stone-furnace", position = { x = -120, y = 40 }, force = "player" })
+    assert_true(furn and furn.valid, "failed to create test furnace for repair")
+    furn.health = 50
+    t.v12_furn_unit = furn.unit_number
+
+    local doomed = surface.create_entity({ name = "wooden-chest", position = { x = -116.5, y = 40.5 }, force = "player" })
+    assert_true(doomed and doomed.valid, "failed to create test chest for on_entity_died")
+    doomed.die()
+
+    local fsum = call_ai("get_factory_summary", { bot_id = "ada" })
+    assert_true(fsum.maintenance and fsum.maintenance.damaged_count >= 1, "expected damaged_count >= 1")
+    assert_true(fsum.maintenance.destroyed_count >= 1, "expected destroyed_count >= 1 after chest.die()")
+
+    local rr = call_ai("repair_and_rebuild", { bot_id = "ada", x = -118, y = 40, radius = 20, auto_supply = false })
+    assert_true(rr and rr.ok == true, "repair_and_rebuild enqueue failed")
+    t.stage = "v12_repair_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 250, "v12_labs_wait timed out")
+end
+
+local function step_v12_repair_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed", "repair_and_rebuild must complete cleanly")
+    local surface = game.surfaces["nauvis"]
+    local furns = surface.find_entities_filtered({ name = "stone-furnace", position = { x = -120, y = 40 }, radius = 1, force = "player" })
+    assert_true(#furns >= 1 and furns[1].health == furns[1].max_health, "furnace must be fully repaired")
+    local rebuilt = surface.count_entities_filtered({ name = "wooden-chest", position = { x = -116.5, y = 40.5 }, radius = 1, force = "player" })
+    assert_true(rebuilt >= 1, "destroyed wooden-chest must be rebuilt")
+
+    local lm_g = call_ai("set_landmark", { bot_id = "ada", landmark_name = "gate_north", x = -112.5, y = 48.5, kind = "defense" })
+    assert_true(lm_g and lm_g.ok == true, "set_landmark gate_north failed")
+    local fa = call_ai("fortify_area", { bot_id = "ada", landmark = "gate_north", turret_count = 2, ammo_per_turret = 10, auto_supply = false })
+    assert_true(fa and fa.ok == true, "fortify_area enqueue failed")
+    t.stage = "v12_fortify_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 300, "v12_repair_wait timed out")
+end
+
+local function step_v12_fortify_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed", "fortify_area must complete cleanly")
+    local surface = game.surfaces["nauvis"]
+    local turrets = surface.find_entities_filtered({
+      name = "gun-turret",
+      position = { x = -112.5, y = 48.5 },
+      radius = 14,
+      force = "player",
+    })
+    assert_true(#turrets >= 2, "expected >=2 gun-turrets placed at landmark gate_north")
+    for _, turret in ipairs(turrets) do
+      local inv = turret.get_inventory(defines.inventory.turret_ammo)
+      assert_true(inv and inv.get_item_count() >= 10, "each fortified turret must be loaded with >=10 ammo")
+    end
+
+    assert_true(call_ai("delete_landmark", { landmark_name = "src_pad" }).ok == true, "delete_landmark src_pad failed")
+    assert_true(call_ai("delete_landmark", { landmark_name = "dst_pad" }).ok == true, "delete_landmark dst_pad failed")
+    assert_true(call_ai("delete_landmark", { landmark_name = "gate_north" }).ok == true, "delete_landmark gate_north failed")
+
+    -- Stage 22: v1.4.0 Features (Role colors, Map pings, Strict unfiltered dump_excess, Upgrade area, Patrol, Auto-respawn + Corpse recovery)
+    surface.request_to_generate_chunks({ x = -145, y = -48 }, 3)
+    surface.force_generate_chunk_requests()
+    clear_test_rect(surface, -172, -68, -118, -28)
+    for _, enemy in ipairs(surface.find_entities_filtered({ position = { x = -145, y = -48 }, radius = 80, force = "enemy" })) do
+      if enemy.valid then
+        enemy.destroy()
+      end
+    end
+
+    local ada_ent = find_bot_entity(surface, "ada")
+    assert_true(ada_ent.color ~= nil and ada_ent.color.r > 0.9 and ada_ent.color.g > 0.45 and ada_ent.color.b < 0.3,
+      "builder Ada should have orange role color on spawn")
+
+    local sc1 = call_ai("set_color", { bot_id = "ada", color = "purple" })
+    assert_true(sc1 and sc1.ok == true and ada_ent.color.b > 0.85, "set_color purple failed")
+    local sc2 = call_ai("set_color", { bot_id = "ada", color = "default" })
+    assert_true(sc2 and sc2.ok == true and ada_ent.color.r > 0.9 and ada_ent.color.b < 0.3, "set_color default reset failed")
+
+    -- Inline [gps=x,y] map ping parsing + persistent last_ping + resolve_point("ping")
+    local ping_chat = call_ai("simulate_chat", {
+      player_name = "Alice",
+      player_index = 1,
+      position = { x = -158, y = -48 },
+      message = "@Ada check here [gps=-154.5,-48.5]",
+    })
+    assert_true(ping_chat and ping_chat.ok == true and ping_chat.entry and ping_chat.entry.ping_position ~= nil,
+      "simulate_chat must extract inline [gps=...] ping_position")
+    assert_true(math.abs(ping_chat.entry.ping_position.x - (-154.5)) < 0.1, "parsed ping X mismatch")
+
+    local followup_chat = call_ai("simulate_chat", {
+      player_name = "Alice",
+      player_index = 1,
+      position = { x = -158, y = -48 },
+      message = "@Ada walk to last ping",
+    })
+    assert_true(followup_chat and followup_chat.ok == true and followup_chat.entry and followup_chat.entry.last_ping ~= nil,
+      "follow-up chat must attach persistent last_ping")
+
+    ada_ent.teleport({ -162, -48 })
+    local mp = call_ai("move_to", { bot_id = "ada", landmark = "ping" })
+    assert_true(mp and mp.ok == true, "move_to landmark='ping' failed: " .. helpers.table_to_json(mp or {}))
+
+    t.stage = "v14_ping_move_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 300, "v12_fortify_wait timed out")
+end
+
+-- Stage 22: v1.4.0 feature verifications ------------------------------------
+
+local function step_v14_ping_move_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed", "move_to ping must complete")
+    assert_true(dist(st.position, { x = -154.5, y = -48.5 }) <= 1.5, "ada did not reach ping coordinate")
+
+    local surface = game.surfaces["nauvis"]
+    local ada_ent = find_bot_entity(surface, "ada")
+    ada_ent.teleport({ -156, -42 })
+    ada_ent.get_main_inventory().clear()
+    ada_ent.get_inventory(defines.inventory.character_guns).clear()
+    ada_ent.get_inventory(defines.inventory.character_ammo).clear()
+    ada_ent.get_inventory(defines.inventory.character_armor).clear()
+    ada_ent.insert({ name = "wood", count = 12 })
+    ada_ent.insert({ name = "stone", count = 15 })
+    ada_ent.insert({ name = "iron-ore", count = 8 })
+    ada_ent.insert({ name = "submachine-gun", count = 1 })
+    ada_ent.insert({ name = "firearm-magazine", count = 10 })
+    ada_ent.insert({ name = "repair-pack", count = 1 })
+    ada_ent.insert({ name = "raw-fish", count = 2 })
+    call_ai("equip_gear", { bot_id = "ada" })
+    ada_ent.insert({ name = "shotgun", count = 1 })
+
+    -- Filtered & logistic chests placed CLOSER than the unfiltered wooden-chest: MUST NEVER receive dumped items!
+    local c_stor = surface.create_entity({ name = "storage-chest", position = { x = -154.5, y = -42.5 }, force = "player" })
+    assert_true(c_stor and c_stor.valid, "failed to create filtered storage-chest")
+    c_stor.storage_filter = "copper-plate"
+    t.v14_stor_unit = c_stor.unit_number
+
+    local c_req = surface.create_entity({ name = "requester-chest", position = { x = -154.5, y = -40.5 }, force = "player" })
+    assert_true(c_req and c_req.valid, "failed to create requester-chest")
+    t.v14_req_unit = c_req.unit_number
+
+    local c_prov = surface.create_entity({ name = "passive-provider-chest", position = { x = -153.5, y = -42.5 }, force = "player" })
+    assert_true(c_prov and c_prov.valid, "failed to create passive-provider-chest")
+    t.v14_prov_unit = c_prov.unit_number
+
+    local furn_fuel = surface.create_entity({ name = "stone-furnace", position = { x = -152, y = -40 }, force = "player" })
+    assert_true(furn_fuel and furn_fuel.valid, "failed to create fuel furnace for dump_excess")
+    t.v14_fuel_furn_unit = furn_fuel.unit_number
+
+    local c_ok = surface.create_entity({ name = "wooden-chest", position = { x = -146.5, y = -42.5 }, force = "player" })
+    assert_true(c_ok and c_ok.valid, "failed to create unfiltered wooden-chest")
+    t.v14_unfiltered_unit = c_ok.unit_number
+
+    local de = call_ai("dump_excess", { bot_id = "ada", mode = "junk", burn_wood = true, radius = 32 })
+    assert_true(de and de.ok == true, "dump_excess dispatch failed: " .. helpers.table_to_json(de or {}))
+    t.stage = "v14_dump_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 200, "v14_ping_move_wait timed out")
+end
+
+local function step_v14_dump_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed", "dump_excess must complete cleanly: " .. helpers.table_to_json(st.last_task_result or {}))
+    local surface = game.surfaces["nauvis"]
+    local ada_ent = find_bot_entity(surface, "ada")
+    local c_stor = find_entity_by_unit(surface, "storage-chest", t.v14_stor_unit)
+    local c_req = find_entity_by_unit(surface, "requester-chest", t.v14_req_unit)
+    local c_prov = find_entity_by_unit(surface, "passive-provider-chest", t.v14_prov_unit)
+    local furn_fuel = find_entity_by_unit(surface, "stone-furnace", t.v14_fuel_furn_unit)
+    local c_ok = find_entity_by_unit(surface, "wooden-chest", t.v14_unfiltered_unit)
+
+    assert_eq(c_stor.get_inventory(defines.inventory.chest).get_item_count(), 0, "filtered storage-chest must stay EMPTY")
+    assert_eq(c_req.get_inventory(defines.inventory.chest).get_item_count(), 0, "requester-chest must stay EMPTY")
+    assert_eq(c_prov.get_inventory(defines.inventory.chest).get_item_count(), 0, "passive-provider-chest must stay EMPTY")
+
+    assert_eq(furn_fuel.get_fuel_inventory().get_item_count("wood"), 10, "furnace must burn up to 10 excess wood")
+    assert_eq(c_ok.get_item_count("wood"), 2, "remaining 2 wood must go into unfiltered chest")
+    assert_eq(c_ok.get_item_count("stone"), 15, "15 stone must go into unfiltered chest")
+    assert_eq(c_ok.get_item_count("iron-ore"), 8, "8 iron-ore must go into unfiltered chest")
+
+    assert_eq(ada_ent.get_item_count("repair-pack"), 1, "repair-pack must NOT be dumped")
+    assert_eq(ada_ent.get_item_count("raw-fish"), 2, "raw-fish must NOT be dumped")
+    assert_eq(ada_ent.get_item_count("shotgun"), 1, "spare gun in backpack must NOT be dumped")
+    assert_true(st.combat and st.combat.weapon == "submachine-gun" and (st.combat.ammo_count or 0) >= 1,
+      "weapon & ammo must remain equipped: " .. helpers.table_to_json(st.combat or {}))
+
+    -- Remove unfiltered chest & verify dump_excess strictly refuses filtered chests
+    c_ok.destroy()
+    ada_ent.insert({ name = "stone", count = 5 })
+    local de_fail = call_ai("dump_excess", { bot_id = "ada", mode = "junk", burn_wood = false, radius = 32 })
+    assert_true(de_fail and de_fail.ok == true, "dump_excess second dispatch failed")
+    t.stage = "v14_dump_reject_filtered_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 250, "v14_dump_wait timed out")
+end
+
+local function step_v14_dump_reject_filtered_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "failed" and st.last_task_result.reason == "no_unfiltered_chest_available",
+      "dump_excess must fail with no_unfiltered_chest_available when only filtered/logistic chests exist: " .. helpers.table_to_json(st.last_task_result or {}))
+    local surface = game.surfaces["nauvis"]
+    local c_stor = find_entity_by_unit(surface, "storage-chest", t.v14_stor_unit)
+    local c_req = find_entity_by_unit(surface, "requester-chest", t.v14_req_unit)
+    local c_prov = find_entity_by_unit(surface, "passive-provider-chest", t.v14_prov_unit)
+    assert_eq(c_stor.get_inventory(defines.inventory.chest).get_item_count(), 0, "filtered storage-chest must STILL be empty")
+    assert_eq(c_req.get_inventory(defines.inventory.chest).get_item_count(), 0, "requester-chest must STILL be empty")
+    assert_eq(c_prov.get_inventory(defines.inventory.chest).get_item_count(), 0, "passive-provider-chest must STILL be empty")
+
+    local ada_ent = find_bot_entity(surface, "ada")
+    assert_eq(ada_ent.get_item_count("stone"), 5, "stone must remain safely in bot inventory")
+
+    -- Upgrade area test (furnaces, belts, chests preserving contents)
+    for _, tech in ipairs({ "steel-processing", "advanced-material-processing", "logistics", "logistics-2" }) do
+      if game.forces["player"].technologies[tech] then
+        game.forces["player"].technologies[tech].researched = true
+      end
+    end
+    clear_test_rect(surface, -162, -62, -138, -48)
+    ada_ent.teleport({ -156, -56 })
+    ada_ent.get_main_inventory().clear()
+    ada_ent.insert({ name = "steel-furnace", count = 2 })
+    ada_ent.insert({ name = "fast-transport-belt", count = 2 })
+    ada_ent.insert({ name = "iron-chest", count = 1 })
+
+    local uf1 = surface.create_entity({ name = "stone-furnace", position = { x = -152, y = -56 }, force = "player" })
+    local uf2 = surface.create_entity({ name = "stone-furnace", position = { x = -150, y = -56 }, force = "player" })
+    local ub1 = surface.create_entity({ name = "transport-belt", position = { x = -152.5, y = -53.5 }, direction = defines.direction.east, force = "player" })
+    local ub2 = surface.create_entity({ name = "transport-belt", position = { x = -151.5, y = -53.5 }, direction = defines.direction.east, force = "player" })
+    local uc1 = surface.create_entity({ name = "wooden-chest", position = { x = -148.5, y = -56.5 }, force = "player" })
+    assert_true(uf1 and uf2 and ub1 and ub2 and uc1, "failed to create entities for upgrade_area")
+    uc1.insert({ name = "copper-plate", count = 7 })
+
+    local ug = call_ai("upgrade_area", { bot_id = "ada", x = -151, y = -55, radius = 12, auto_supply = false })
+    assert_true(ug and ug.ok == true, "upgrade_area enqueue failed: " .. helpers.table_to_json(ug or {}))
+    t.stage = "v14_upgrade_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 120, "v14_dump_reject_filtered_wait timed out")
+end
+
+local function step_v14_upgrade_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed",
+      "upgrade_area must complete cleanly: " .. helpers.table_to_json(st.last_task_result or {}))
+    local surface = game.surfaces["nauvis"]
+    local ada_ent = find_bot_entity(surface, "ada")
+    assert_eq(surface.count_entities_filtered({ name = "steel-furnace", position = { x = -151, y = -55 }, radius = 10, force = "player" }), 2, "expected 2 steel-furnaces")
+    assert_eq(surface.count_entities_filtered({ name = "fast-transport-belt", position = { x = -151, y = -55 }, radius = 10, force = "player" }), 2, "expected 2 fast-transport-belts")
+    local iron_chests = surface.find_entities_filtered({ name = "iron-chest", position = { x = -148.5, y = -56.5 }, radius = 1, force = "player" })
+    assert_eq(#iron_chests, 1, "expected wooden-chest upgraded to iron-chest")
+    assert_eq(iron_chests[1].get_item_count("copper-plate"), 7, "chest contents must be preserved after fast_replace upgrade")
+    assert_eq(ada_ent.get_item_count("stone-furnace"), 2, "old stone-furnaces returned to bot")
+    assert_eq(ada_ent.get_item_count("transport-belt"), 2, "old transport-belts returned to bot")
+    assert_eq(ada_ent.get_item_count("wooden-chest"), 1, "old wooden-chest returned to bot")
+
+    -- Patrol landmarks + wall repair + turret ammo refill + auto-respawn & corpse recovery
+    clear_test_rect(surface, -142, -62, -120, -40)
+    local spawn_rex = call_ai("spawn", {
+      name = "Rex",
+      role = "defender",
+      mode = "autonomous",
+      position = { x = -138, y = -52 },
+      respawn_delay_ticks = 20,
+    })
+    assert_true(spawn_rex and spawn_rex.ok == true, "spawn Rex failed")
+    local rex_ent = find_bot_entity(surface, "rex")
+    assert_true(rex_ent.color ~= nil and rex_ent.color.r > 0.9 and rex_ent.color.g < 0.35,
+      "defender Rex must have red role color on spawn")
+
+    rex_ent.insert({ name = "light-armor", count = 1 })
+    rex_ent.insert({ name = "submachine-gun", count = 1 })
+    rex_ent.insert({ name = "piercing-rounds-magazine", count = 20 })
+    rex_ent.insert({ name = "repair-pack", count = 2 })
+    rex_ent.insert({ name = "iron-plate", count = 15 })
+    call_ai("equip_gear", { bot_id = "rex" })
+    rex_ent.insert({ name = "firearm-magazine", count = 10 })
+
+    local wall = surface.create_entity({ name = "stone-wall", position = { x = -132.5, y = -50.5 }, force = "player" })
+    assert_true(wall and wall.valid, "failed to create patrol stone-wall")
+    wall.health = 100
+    t.v14_wall_unit = wall.unit_number
+
+    local pt = surface.create_entity({ name = "gun-turret", position = { x = -134, y = -52 }, force = "player" })
+    assert_true(pt and pt.valid, "failed to create patrol gun-turret")
+    t.v14_pturret_unit = pt.unit_number
+
+    assert_true(call_ai("set_landmark", { bot_id = "rex", landmark_name = "patrol_a", x = -133, y = -51, kind = "defense" }).ok == true, "set patrol_a failed")
+    assert_true(call_ai("set_landmark", { bot_id = "rex", landmark_name = "patrol_b", x = -126, y = -51, kind = "defense" }).ok == true, "set patrol_b failed")
+
+    local pat = call_ai("patrol_landmarks", {
+      bot_id = "rex",
+      landmarks = { "patrol_a", "patrol_b" },
+      loops = 1,
+      dwell_ticks = 12,
+      radius = 10,
+      ammo_per_turret = 5,
+    })
+    assert_true(pat and pat.ok == true, "patrol_landmarks dispatch failed: " .. helpers.table_to_json(pat or {}))
+    t.stage = "v14_patrol_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 300, "v14_upgrade_wait timed out")
+end
+
+local function step_v14_patrol_wait(t)
+  local st = call_ai("get_state", { bot_id = "rex" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed",
+      "patrol_landmarks must complete 1 loop: " .. helpers.table_to_json(st.last_task_result or {}))
+    local surface = game.surfaces["nauvis"]
+    local wall = find_entity_by_unit(surface, "stone-wall", t.v14_wall_unit)
+    local pt = find_entity_by_unit(surface, "gun-turret", t.v14_pturret_unit)
+    assert_true(wall and wall.health == wall.max_health, "patrol must repair damaged wall")
+    local pt_inv = pt.get_inventory(defines.inventory.turret_ammo)
+    assert_true(pt_inv and pt_inv.get_item_count() >= 5, "patrol must load >=5 ammo into turret")
+
+    -- Save a "base" landmark nearby so respawn tests base-landmark respawn & swift recovery walk
+    assert_true(call_ai("set_landmark", { bot_id = "rex", landmark_name = "base", x = -142, y = -52, kind = "general" }).ok == true, "set base landmark failed")
+
+    -- Kill Rex to verify corpse preservation, auto-respawn, and automatic recover_corpse
+    local rex_ent = find_bot_entity(surface, "rex")
+    rex_ent.die()
+
+    local dead_st = call_ai("get_state", { bot_id = "rex" })
+    assert_true(dead_st.pending_respawn == true, "dead Rex must enter pending_respawn")
+    assert_true(dead_st.has_corpse == true, "dead Rex must have valid character-corpse")
+    local corpses = surface.count_entities_filtered({ name = "character-corpse", position = dead_st.corpse_position, radius = 2 })
+    assert_true(corpses >= 1, "character-corpse entity must exist on surface")
+
+    t.stage = "v14_respawn_recover_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 400, "v14_patrol_wait timed out")
+end
+
+local function step_v14_respawn_recover_wait(t)
+  local st = call_ai("get_state", { bot_id = "rex" })
+  if st.valid == true and st.pending_respawn == false and st.has_corpse == false and st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.type == "recover_corpse" and st.last_task_result.status == "completed",
+      "Rex must auto-execute and complete recover_corpse: " .. helpers.table_to_json(st.last_task_result or {}))
+    local surface = game.surfaces["nauvis"]
+    local rex_ent = find_bot_entity(surface, "rex")
+    assert_true(rex_ent.color ~= nil and rex_ent.color.r > 0.9 and rex_ent.color.g < 0.35,
+      "respawned Rex must keep red role color")
+    assert_eq(rex_ent.get_item_count("iron-plate"), 15, "recovered 15 iron-plate from corpse")
+    assert_true(st.combat and st.combat.armor == "light-armor" and st.combat.weapon == "submachine-gun" and st.combat.ammo_count >= 10,
+      "recovered armor, gun, and remaining ammo must be re-equipped: " .. helpers.table_to_json(st.combat or {}))
+
+    assert_true(call_ai("delete_landmark", { landmark_name = "patrol_a" }).ok == true, "delete_landmark patrol_a failed")
+    assert_true(call_ai("delete_landmark", { landmark_name = "patrol_b" }).ok == true, "delete_landmark patrol_b failed")
+    assert_true(call_ai("delete_landmark", { landmark_name = "base" }).ok == true, "delete_landmark base failed")
+    assert_true(call_ai("despawn", { bot_id = "rex" }).ok == true, "final despawn rex failed")
+    assert_true(call_ai("stop", { bot_id = "ada" }).ok == true, "reset stop ada before v15 failed")
+    assert_true(call_ai("set_mode", { bot_id = "ada", mode = "autonomous" }).ok == true, "re-enable ada for v15 failed")
+
+    local ada_ent = find_bot_entity(surface, "ada")
+    ada_ent.get_main_inventory().clear()
+
+    surface.request_to_generate_chunks({ x = -150, y = -100 }, 3)
+    surface.force_generate_chunk_requests()
+    local enemies = surface.find_entities_filtered({
+      area = { { -210, -160 }, { -90, -55 } },
+      force = "enemy",
+    })
+    for _, enemy in ipairs(enemies) do
+      if enemy.valid then
+        enemy.destroy()
+      end
+    end
+    clear_test_rect(surface, -184, -138, -110, -70)
+    game.forces["player"].chart(surface, { { -192, -144 }, { -96, -64 } })
+
+    t.stage = "v15_chart_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 600, "v14_respawn_recover_wait timed out: " .. helpers.table_to_json(st or {}))
+end
+
+local function find_landmark_entry(lm_name)
+  local res = call_ai("list_landmarks", {})
+  assert_true(res and res.ok == true, "list_landmarks failed")
+  local target = string.lower(lm_name)
+  for _, entry in ipairs(res.landmarks or {}) do
+    if string.lower(tostring(entry.id or "")) == target or string.lower(tostring(entry.name or "")) == target then
+      return entry
+    end
+  end
+  return nil
+end
+
+local function step_v15_chart_wait(t)
+  local surface = game.surfaces["nauvis"]
+  local force = game.forces["player"]
+  local chunks = {
+    { x = -6, y = -4 }, { x = -5, y = -4 }, { x = -4, y = -4 },
+    { x = -6, y = -3 }, { x = -5, y = -3 }, { x = -4, y = -3 },
+  }
+  local all_charted = true
+  for _, ch in ipairs(chunks) do
+    if not force.is_chunk_charted(surface, ch) then
+      all_charted = false
+      break
+    end
+  end
+
+  if all_charted then
+    -- Stage 23a: Native Factorio player map tags auto-synced to landmarks
+    local t1 = force.add_chart_tag(surface, { position = { x = -160, y = -84 }, text = "west_iron_ore" })
+    local t2 = force.add_chart_tag(surface, { position = { x = -148, y = -84 }, text = "def: south_wall" })
+    local t3 = force.add_chart_tag(surface, { position = { x = -144, y = -84 }, text = "[LM] ignored_internal" })
+    local t4 = force.add_chart_tag(surface, { position = { x = -142, y = -84 }, text = "Ada: ignored_status" })
+    assert_true(t1 and t1.valid and t2 and t2.valid, "failed to create player chart tags")
+
+    local lm1 = find_landmark_entry("west_iron_ore")
+    assert_true(lm1 ~= nil and lm1.kind == "mine", "player chart tag west_iron_ore must auto-sync as mine landmark")
+    local lm2 = find_landmark_entry("south_wall")
+    assert_true(lm2 ~= nil and lm2.kind == "defense", "player chart tag 'def: south_wall' must auto-sync as defense landmark")
+    assert_true(find_landmark_entry("[LM] ignored_internal") == nil, "internal [LM] chart tag must be ignored")
+    assert_true(find_landmark_entry("Ada: ignored_status") == nil, "internal bot status tag must be ignored")
+
+    t1.text = "west_iron_ore_2"
+    t2.destroy()
+    if t3 and t3.valid then t3.destroy() end
+    if t4 and t4.valid then t4.destroy() end
+
+    assert_true(find_landmark_entry("west_iron_ore") == nil, "old west_iron_ore landmark must be removed after rename")
+    local lm1_renamed = find_landmark_entry("west_iron_ore_2")
+    assert_true(lm1_renamed ~= nil and lm1_renamed.kind == "mine", "renamed chart tag west_iron_ore_2 must exist")
+    assert_true(find_landmark_entry("south_wall") == nil, "destroyed chart tag south_wall must be removed from landmarks")
+
+    -- Stage 23b: Early burner mining outpost using map-tag landmark anchor
+    for ox = -162, -157 do
+      for oy = -86, -83 do
+        surface.create_entity({ name = "iron-ore", position = { x = ox + 0.5, y = oy + 0.5 }, amount = 2000 })
+      end
+    end
+    local ada_ent = find_bot_entity(surface, "ada")
+    ada_ent.teleport({ -165, -84 })
+    ada_ent.get_main_inventory().clear()
+    ada_ent.insert({ name = "burner-mining-drill", count = 4 })
+    ada_ent.insert({ name = "stone-furnace", count = 4 })
+    ada_ent.insert({ name = "burner-inserter", count = 4 })
+    ada_ent.insert({ name = "wooden-chest", count = 6 })
+
+    local out_b = call_ai("build_outpost", {
+      bot_id = "ada",
+      tier = "burner",
+      size = "small",
+      include_smelting = true,
+      include_chests = true,
+      anchor = "west_iron_ore_2",
+      landmark_name = "outpost_burner",
+      auto_supply = false,
+    })
+    assert_true(out_b and out_b.ok == true, "burner build_outpost dispatch failed: " .. helpers.table_to_json(out_b or {}))
+    assert_true(out_b.tiers and out_b.tiers.drill == "burner-mining-drill" and out_b.tiers.furnace == "stone-furnace",
+      "burner outpost must resolve burner tiers: " .. helpers.table_to_json(out_b.tiers or {}))
+
+    t.v15_tag1_num = t1.tag_number
+    t.stage = "v15_burner_outpost_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 200, "v15_chart_wait timed out waiting for chunk charting")
+end
+
+local function step_v15_burner_outpost_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed",
+      "burner outpost build must complete: " .. helpers.table_to_json(st.last_task_result or {}))
+    local surface = game.surfaces["nauvis"]
+    local center = { x = -160, y = -84 }
+    assert_true(surface.count_entities_filtered({ name = "burner-mining-drill", position = center, radius = 18, force = "player" }) >= 2,
+      "expected >= 2 burner-mining-drills at burner outpost")
+    assert_true(surface.count_entities_filtered({ name = "stone-furnace", position = center, radius = 18, force = "player" }) >= 2,
+      "expected >= 2 stone-furnaces at burner outpost")
+    assert_true(surface.count_entities_filtered({ name = "wooden-chest", position = center, radius = 18, force = "player" }) >= 2,
+      "expected >= 2 wooden-chests at burner outpost")
+    local lm_b = find_landmark_entry("outpost_burner")
+    assert_true(lm_b ~= nil and lm_b.kind == "mine", "burner outpost must auto-save mine landmark")
+
+    -- Stage 23c: Auto-tier late-game electric mining outpost with water obstacle + defense
+    local force = game.forces["player"]
+    for _, tech_name in ipairs({
+      "fast-inserter",
+      "electric-energy-distribution-1",
+      "advanced-material-processing-2",
+      "logistics-2",
+      "steel-processing",
+      "stone-wall",
+      "gun-turret",
+    }) do
+      if force.technologies[tech_name] then
+        force.technologies[tech_name].researched = true
+      end
+    end
+
+    local sp = surface.create_entity({ name = "solar-panel", position = { x = -120, y = -124 }, force = "player" })
+    assert_true(sp and sp.valid, "failed to place solar-panel for grid power check")
+
+    for ox = -156, -152 do
+      for oy = -114, -110 do
+        surface.create_entity({ name = "iron-ore", position = { x = ox + 0.5, y = oy + 0.5 }, amount = 2000 })
+      end
+    end
+    local water_tiles = {}
+    for wx = -160, -144 do
+      for wy = -108, -104 do
+        water_tiles[#water_tiles + 1] = { name = "water", position = { x = wx, y = wy } }
+      end
+    end
+    surface.set_tiles(water_tiles)
+
+    local ada_ent = find_bot_entity(surface, "ada")
+    ada_ent.teleport({ -162, -112 })
+    ada_ent.get_main_inventory().clear()
+    ada_ent.insert({ name = "electric-mining-drill", count = 6 })
+    ada_ent.insert({ name = "electric-furnace", count = 6 })
+    ada_ent.insert({ name = "fast-transport-belt", count = 60 })
+    ada_ent.insert({ name = "fast-inserter", count = 20 })
+    ada_ent.insert({ name = "medium-electric-pole", count = 20 })
+    ada_ent.insert({ name = "steel-chest", count = 6 })
+    ada_ent.insert({ name = "gun-turret", count = 4 })
+    ada_ent.insert({ name = "stone-wall", count = 24 })
+    ada_ent.get_main_inventory().insert({ name = "piercing-rounds-magazine", count = 40 })
+
+    local out_a = call_ai("build_outpost", {
+      bot_id = "ada",
+      size = "small",
+      include_smelting = true,
+      include_chests = true,
+      include_defense = true,
+      turret_count = 2,
+      x = -154,
+      y = -112,
+      landmark_name = "outpost_auto_def",
+      auto_supply = false,
+    })
+    assert_true(out_a and out_a.ok == true, "auto build_outpost dispatch failed: " .. helpers.table_to_json(out_a or {}))
+    assert_true(out_a.tiers and out_a.tiers.drill == "electric-mining-drill"
+      and out_a.tiers.furnace == "electric-furnace"
+      and out_a.tiers.belt == "fast-transport-belt"
+      and out_a.tiers.inserter == "fast-inserter"
+      and out_a.tiers.chest == "steel-chest"
+      and out_a.tiers.pole == "medium-electric-pole",
+      "auto build_outpost must pick unlocked high tiers: " .. helpers.table_to_json(out_a.tiers or {}))
+
+    t.stage = "v15_auto_outpost_wait"
+    t.stage_start_tick = game.tick
+    return
+  end
+  assert_true(game.tick - t.stage_start_tick < 450, "v15_burner_outpost_wait timed out: " .. helpers.table_to_json(st or {}))
+end
+
+local function step_v15_auto_outpost_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil and st.last_task_result and st.last_task_result.type == "fortify_area" then
+    assert_true(st.last_task_result.status == "completed",
+      "post-outpost fortify_area must complete: " .. helpers.table_to_json(st.last_task_result or {}))
+    local surface = game.surfaces["nauvis"]
+    local center = { x = -154, y = -112 }
+    assert_true(surface.count_entities_filtered({ name = "electric-mining-drill", position = center, radius = 28, force = "player" }) >= 2,
+      "expected >= 2 electric-mining-drills at auto outpost")
+    assert_true(surface.count_entities_filtered({ name = "electric-furnace", position = center, radius = 28, force = "player" }) >= 2,
+      "expected >= 2 electric-furnaces at auto outpost")
+    assert_true(surface.count_entities_filtered({ name = "fast-transport-belt", position = center, radius = 28, force = "player" }) >= 6,
+      "expected >= 6 fast-transport-belts at auto outpost")
+    assert_true(surface.count_entities_filtered({ name = "steel-chest", position = center, radius = 28, force = "player" }) >= 1,
+      "expected >= 1 steel-chest at auto outpost")
+    local turrets = surface.find_entities_filtered({ name = "gun-turret", position = center, radius = 28, force = "player" })
+    assert_true(#turrets >= 2, "expected >= 2 gun-turrets at defended auto outpost")
+    local loaded = 0
+    local turret_info = {}
+    for _, tur in ipairs(turrets) do
+      local tinv = tur.get_inventory(defines.inventory.turret_ammo)
+      local cnt = (tinv and tinv.valid) and tinv.get_item_count() or 0
+      turret_info[#turret_info + 1] = { pos = tur.position, ammo = cnt }
+      if cnt >= 10 then
+        loaded = loaded + 1
+      end
+    end
+    assert_true(loaded >= 2, "expected >= 2 loaded gun-turrets at auto outpost: " .. helpers.table_to_json({
+      fortify = st.last_task_result,
+      bot_pos = st.position,
+      inv = st.inventory,
+      turrets = turret_info,
+    }))
+    assert_true(surface.count_entities_filtered({ name = "stone-wall", position = center, radius = 28, force = "player" }) >= 4,
+      "expected >= 4 stone-walls at defended auto outpost")
+    local lm_def = find_landmark_entry("outpost_auto_def")
+    assert_true(lm_def ~= nil and lm_def.kind == "defense", "defended outpost must auto-save defense landmark")
+
+    -- Stage 23d: smelting_column with tier="auto" and output_chest=true
+    local ada_ent = find_bot_entity(surface, "ada")
+    ada_ent.teleport({ -130, -86 })
+    ada_ent.get_main_inventory().clear()
+    ada_ent.insert({ name = "electric-furnace", count = 4 })
+    ada_ent.insert({ name = "fast-inserter", count = 12 })
+    ada_ent.insert({ name = "fast-transport-belt", count = 30 })
+    ada_ent.insert({ name = "medium-electric-pole", count = 10 })
+    ada_ent.insert({ name = "steel-chest", count = 2 })
+
+    local sm_res = call_ai("build_module", {
+      bot_id = "ada",
+      module_type = "smelting_column",
+      count = 2,
+      tier = "auto",
+      output_chest = true,
+      x = -126,
+      y = -88,
+      auto_supply = false,
+    })
+    assert_true(sm_res and sm_res.ok == true, "smelting_column auto + output_chest dispatch failed: " .. helpers.table_to_json(sm_res or {}))
+
+    t.stage = "v15_smelting_chest_wait"
+    t.stage_start_tick = game.tick
+    return
+  elseif st.active_task == nil and st.last_task_result and st.last_task_result.type == "build_module" and st.last_task_result.status ~= "completed" then
+    error("auto build_outpost failed before fortify_area: " .. helpers.table_to_json(st.last_task_result))
+  end
+  assert_true(game.tick - t.stage_start_tick < 900, "v15_auto_outpost_wait timed out: " .. helpers.table_to_json(st or {}))
+end
+
+local function step_v15_smelting_chest_wait(t)
+  local st = call_ai("get_state", { bot_id = "ada" })
+  if st.active_task == nil then
+    assert_true(st.last_task_result and st.last_task_result.status == "completed",
+      "smelting_column auto + output_chest must complete: " .. helpers.table_to_json(st.last_task_result or {}))
+    local surface = game.surfaces["nauvis"]
+    local center = { x = -126, y = -88 }
+    assert_eq(surface.count_entities_filtered({ name = "electric-furnace", position = center, radius = 18, force = "player" }), 2,
+      "expected 2 electric-furnaces in auto smelting_column")
+    assert_true(surface.count_entities_filtered({ name = "steel-chest", position = center, radius = 18, force = "player" }) >= 1,
+      "expected >= 1 steel-chest from output_chest=true")
+    assert_true(surface.count_entities_filtered({ name = "fast-transport-belt", position = center, radius = 18, force = "player" }) >= 6,
+      "expected >= 6 fast-transport-belts in auto smelting_column")
+
+    assert_true(call_ai("delete_landmark", { landmark_name = "outpost_burner" }).ok == true, "cleanup outpost_burner failed")
+    assert_true(call_ai("delete_landmark", { landmark_name = "outpost_auto_def" }).ok == true, "cleanup outpost_auto_def failed")
+    local force = game.forces["player"]
+    for _, tag in ipairs(force.find_chart_tags(surface)) do
+      if tag and tag.valid and tag.tag_number == t.v15_tag1_num then
+        tag.destroy()
+      end
+    end
+    assert_true(call_ai("stop", { bot_id = "ada" }).ok == true, "final stop ada failed")
+
     t.stage = "done"
     log("[AI_COMPANION_TEST] ALL_TESTS_PASSED")
     script.finish_test(true)
     return
   end
-  assert_true(game.tick - t.stage_start_tick < 250, "m10_auto_req_wait timed out")
+  assert_true(game.tick - t.stage_start_tick < 500, "v15_smelting_chest_wait timed out: " .. helpers.table_to_json(st or {}))
 end
 
 local STAGE_HANDLERS = {
@@ -1593,6 +2432,23 @@ local STAGE_HANDLERS = {
   m9_resume_ghosts_wait = step_m9_resume_ghosts_wait,
   m10_fulfill_wait = step_m10_fulfill_wait,
   m10_auto_req_wait = step_m10_auto_req_wait,
+  v11_visuals_and_despawn = step_v11_visuals_and_despawn,
+  v12_belts_wait = step_v12_belts_wait,
+  v12_power_wait = step_v12_power_wait,
+  v12_pipes_wait = step_v12_pipes_wait,
+  v12_labs_wait = step_v12_labs_wait,
+  v12_repair_wait = step_v12_repair_wait,
+  v12_fortify_wait = step_v12_fortify_wait,
+  v14_ping_move_wait = step_v14_ping_move_wait,
+  v14_dump_wait = step_v14_dump_wait,
+  v14_dump_reject_filtered_wait = step_v14_dump_reject_filtered_wait,
+  v14_upgrade_wait = step_v14_upgrade_wait,
+  v14_patrol_wait = step_v14_patrol_wait,
+  v14_respawn_recover_wait = step_v14_respawn_recover_wait,
+  v15_chart_wait = step_v15_chart_wait,
+  v15_burner_outpost_wait = step_v15_burner_outpost_wait,
+  v15_auto_outpost_wait = step_v15_auto_outpost_wait,
+  v15_smelting_chest_wait = step_v15_smelting_chest_wait,
 }
 
 script.on_init(function()
@@ -1622,7 +2478,7 @@ script.on_event(defines.events.on_tick, function(event)
     return
   end
 
-  if event.tick >= 7200 then
+  if event.tick >= 15500 then
     local stalled_stage = t.stage
     t.stage = "done"
     fail("timeout reached at stage=" .. tostring(stalled_stage) .. " tick=" .. tostring(event.tick))

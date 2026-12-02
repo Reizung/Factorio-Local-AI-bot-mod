@@ -24,6 +24,12 @@ function state.init()
   storage.object_registrations = {}
   storage.logistics_requests = {}
   storage.zone_reservations = {}
+  storage.hud_players = {}
+  storage.landmarks = {}
+  storage.destroyed_entities = {}
+  storage.next_destroyed_id = 1
+  storage.player_pings = {}
+  storage.last_ping = nil
 end
 
 --- Lazily ensure all expected storage keys exist (safe on config change or runtime calls).
@@ -62,6 +68,69 @@ function state.ensure()
   if storage.zone_reservations == nil then
     storage.zone_reservations = {}
   end
+  if storage.hud_players == nil then
+    storage.hud_players = {}
+  end
+  if storage.landmarks == nil then
+    storage.landmarks = {}
+  end
+  if storage.destroyed_entities == nil then
+    storage.destroyed_entities = {}
+  end
+  if storage.next_destroyed_id == nil then
+    storage.next_destroyed_id = 1
+  end
+  if storage.player_pings == nil then
+    storage.player_pings = {}
+  end
+end
+
+--- Look up the freshest recent map ping for a player index/name or latest ping globally.
+function state.get_latest_ping(player_ref, surface_name, max_age_ticks)
+  if type(storage.player_pings) ~= "table" then
+    return nil
+  end
+  local limit = tonumber(max_age_ticks) or 18000
+  local entry = nil
+
+  if type(player_ref) == "number" then
+    entry = storage.player_pings[player_ref]
+  elseif type(player_ref) == "string" and player_ref ~= "" then
+    local target = state.normalize_id(player_ref)
+    if target then
+      local best_tick = -1
+      for _, p_entry in pairs(storage.player_pings) do
+        if type(p_entry) == "table" and state.normalize_id(p_entry.player_name) == target then
+          if (p_entry.tick or 0) >= best_tick then
+            best_tick = p_entry.tick or 0
+            entry = p_entry
+          end
+        end
+      end
+    end
+  end
+
+  if entry == nil and (player_ref == nil or player_ref == "") then
+    entry = storage.last_ping
+  end
+
+  if type(entry) ~= "table" or type(entry.position) ~= "table" then
+    return nil
+  end
+  if surface_name and entry.surface and entry.surface ~= surface_name then
+    return nil
+  end
+  local age = game.tick - (entry.tick or 0)
+  if age < 0 or age > limit then
+    return nil
+  end
+  return {
+    position = { x = entry.position.x, y = entry.position.y },
+    surface = entry.surface,
+    tick = entry.tick,
+    player_index = entry.player_index,
+    player_name = entry.player_name,
+  }
 end
 
 --- Trim whitespace and lowercase a bot identifier. Returns nil if empty/invalid.

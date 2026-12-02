@@ -25,6 +25,7 @@ TOOL_TO_RCON_COMMAND: dict[str, str] = {
     "craft_item": "ai_craft_item",
     "place_entity": "ai_place_entity",
     "build_module": "ai_build_module",
+    "build_outpost": "ai_build_outpost",
     "transfer_items": "ai_transfer_items",
     "equip_gear": "ai_equip_gear",
     "pickup_items": "ai_pickup_items",
@@ -34,8 +35,22 @@ TOOL_TO_RCON_COMMAND: dict[str, str] = {
     "fetch_items": "ai_fetch_items",
     "smelt_items": "ai_smelt_items",
     "refuel_machines": "ai_refuel_machines",
+    "dump_excess": "ai_dump_excess",
     "resume_ghosts": "ai_resume_ghosts",
     "analyze_bom": "ai_analyze_bom",
+    "connect_belts": "ai_connect_belts",
+    "extend_power": "ai_extend_power",
+    "connect_pipes": "ai_connect_pipes",
+    "repair_and_rebuild": "ai_repair_and_rebuild",
+    "fortify_area": "ai_fortify_area",
+    "upgrade_area": "ai_upgrade_area",
+    "patrol_landmarks": "ai_patrol_landmarks",
+    "recover_corpse": "ai_recover_corpse",
+    "set_research": "ai_set_research",
+    "supply_labs": "ai_supply_labs",
+    "set_landmark": "ai_set_landmark",
+    "list_landmarks": "ai_list_landmarks",
+    "delete_landmark": "ai_delete_landmark",
     "request_items": "ai_request_items",
     "fulfill_request": "ai_fulfill_request",
     "list_requests": "ai_list_requests",
@@ -74,14 +89,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "move_to",
-        "Walk to target world coordinates (x, y) using Factorio pathfinding.",
+        "Walk to target world coordinates (x, y), a saved landmark, or player map ping ('ping') using Factorio pathfinding.",
         {
             "x": {"type": "number", "description": "Target X coordinate"},
             "y": {"type": "number", "description": "Target Y coordinate"},
+            "landmark": {"type": "string", "description": "Optional saved landmark name or 'ping' instead of (x, y)"},
             "radius": {"type": "number", "description": "Optional arrival radius in tiles"},
             "queue": {"type": "boolean", "description": "If true, queue after active task"},
         },
-        required=["x", "y"],
     ),
     _fn(
         "follow_player",
@@ -140,7 +155,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "build_module",
-        "Plan, place ghosts, clear trees/rocks, and build a verified factory module step by step.",
+        "Plan, place ghosts, clear trees/rocks, and build a verified factory module step by step (supports auto-tiering and output_chest=true).",
         {
             "module_type": {
                 "type": "string",
@@ -150,12 +165,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "smelting_column",
                     "assembler_line",
                     "steam_power_block",
+                    "mining_outpost",
                 ],
                 "description": "Factory stamp template to build",
             },
             "anchor": {
                 "type": "string",
-                "description": "Placement anchor: near_bot, near_player, near_resource:<name>, or near_water",
+                "description": "Placement anchor: near_bot, near_player, ping, landmark:<name>, near_resource:<name>, or near_water",
             },
             "recipe": {
                 "type": "string",
@@ -165,6 +181,28 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "type": "integer",
                 "description": "Number of machines/units in the module",
             },
+            "tier": {
+                "type": "string",
+                "enum": ["auto", "basic", "burner", "steel", "electric"],
+                "description": "Tech tier selection (auto detects unlocked furnaces/belts/drills/chests)",
+            },
+            "output_chest": {
+                "type": "boolean",
+                "description": "Add an end-of-line inserter + chest on electric_miner_row, smelting_column, or assembler_line",
+            },
+            "size": {
+                "type": "string",
+                "enum": ["small", "medium", "large"],
+                "description": "Outpost scale preset when building mining_outpost",
+            },
+            "resource": {
+                "type": "string",
+                "description": "Optional target ore resource name for mining_outpost (e.g. iron-ore, copper-ore)",
+            },
+            "include_smelting": {"type": "boolean", "description": "Include smelting column in mining_outpost (default true)"},
+            "include_chests": {"type": "boolean", "description": "Include output/fuel chests in mining_outpost (default true)"},
+            "include_defense": {"type": "boolean", "description": "Place perimeter gun turrets/walls around mining_outpost (default false)"},
+            "turret_count": {"type": "integer", "description": "Number of perimeter gun turrets (1..4, default 2)"},
             "auto_supply": {
                 "type": "boolean",
                 "description": "Automatically fetch/smelt/mine/craft missing items until finished (default true)",
@@ -179,6 +217,29 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
         required=["module_type"],
+    ),
+    _fn(
+        "build_outpost",
+        "Establish an adaptive, terrain-aware mining outpost on an ore patch with auto-selected tech tiers (burner/stone/steel/electric), optional smelting, output chests, perimeter turrets/walls, and auto-saved landmark.",
+        {
+            "x": {"type": "number", "description": "Optional target X coordinate"},
+            "y": {"type": "number", "description": "Optional target Y coordinate"},
+            "anchor": {"type": "string", "description": "Placement anchor: 'ping', 'near_player', 'near_bot', landmark name, or 'near_resource:<name>'"},
+            "resource": {"type": "string", "description": "Optional ore prototype name (auto-detected near anchor if omitted)"},
+            "size": {"type": "string", "enum": ["small", "medium", "large"], "description": "Outpost scale: small (2 drills), medium (4 drills), large (6 drills)"},
+            "count": {"type": "integer", "description": "Optional explicit drill count (1..6)"},
+            "tier": {"type": "string", "enum": ["auto", "basic", "burner", "steel", "electric"], "description": "Equipment tier (default auto)"},
+            "furnace_tier": {"type": "string", "description": "Optional explicit furnace override (stone-furnace, steel-furnace, electric-furnace)"},
+            "belt_tier": {"type": "string", "description": "Optional explicit belt override"},
+            "include_smelting": {"type": "boolean", "description": "Include integrated smelting column (default true)"},
+            "include_chests": {"type": "boolean", "description": "Include output/fuel chests and inserters (default true)"},
+            "include_defense": {"type": "boolean", "description": "Include perimeter gun turrets + stone walls + ammo loading (default false)"},
+            "turret_count": {"type": "integer", "description": "Corner turrets when include_defense=true (1..4, default 2)"},
+            "include_walls": {"type": "boolean", "description": "Wrap corner turrets with stone walls if unlocked (default true)"},
+            "landmark_name": {"type": "string", "description": "Optional custom landmark name (auto-named e.g. iron_outpost_1 if omitted)"},
+            "auto_supply": {"type": "boolean", "description": "Automatically fetch/smelt/mine/craft missing parts (default true)"},
+            "queue": {"type": "boolean", "description": "If true, queue after active task"},
+        },
     ),
     _fn(
         "transfer_items",
@@ -287,17 +348,34 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
             "x": {"type": "number", "description": "Optional center X"},
             "y": {"type": "number", "description": "Optional center Y"},
-            "anchor": {"type": "string", "description": "Optional 'near_bot' or 'near_player'"},
+            "anchor": {"type": "string", "description": "Optional 'near_bot', 'near_player', 'ping', or landmark name"},
+            "queue": {"type": "boolean", "description": "If true, queue after active task"},
+        },
+    ),
+    _fn(
+        "dump_excess",
+        "Safely tidy backpack: burn excess wood in furnaces/boilers and deposit junk/surplus ONLY into strictly unfiltered chests (never filtered/requester/buffer chests or weapons/ammo/armor).",
+        {
+            "mode": {
+                "type": "string",
+                "enum": ["junk", "all"],
+                "description": "junk = excess wood/stone/ores + extra coal (default); all = all non-gear inventory items",
+            },
+            "burn_wood": {"type": "boolean", "description": "Feed excess wood into nearby furnaces/boilers as fuel first (default true)"},
+            "radius": {"type": "number", "description": "Chest search radius in tiles (default 48)"},
+            "x": {"type": "number", "description": "Optional center X"},
+            "y": {"type": "number", "description": "Optional center Y"},
+            "anchor": {"type": "string", "description": "Optional 'near_bot', 'near_player', 'ping', or landmark name"},
             "queue": {"type": "boolean", "description": "If true, queue after active task"},
         },
     ),
     _fn(
         "defend_area",
-        "Hold or patrol an area around coordinates, near_bot, or near_player and shoot approaching enemies.",
+        "Hold or patrol an area around coordinates, near_bot, near_player, landmark, or map ping ('ping') and shoot approaching enemies.",
         {
             "x": {"type": "number", "description": "Optional anchor X coordinate"},
             "y": {"type": "number", "description": "Optional anchor Y coordinate"},
-            "anchor": {"type": "string", "description": "Optional 'near_bot' or 'near_player'"},
+            "anchor": {"type": "string", "description": "Optional 'near_bot', 'near_player', 'ping', or landmark name"},
             "radius": {"type": "number", "description": "Engagement radius in tiles (default 24)"},
             "clear_only": {"type": "boolean", "description": "If true, complete once the area is clear"},
             "queue": {"type": "boolean", "description": "If true, queue after active task"},
@@ -315,11 +393,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     ),
     _fn(
         "resume_ghosts",
-        "Finish building placed blueprints/entity ghosts near a player or coordinates: automatically walks there, clears obstacles, gathers/crafts missing parts, and builds all ghosts (do NOT call move_to first).",
+        "Finish building placed blueprints/entity ghosts near a player, map ping, or coordinates: automatically walks there, clears obstacles, gathers/crafts missing parts, and builds all ghosts (do NOT call move_to first).",
         {
             "x": {"type": "number", "description": "Optional center X coordinate"},
             "y": {"type": "number", "description": "Optional center Y coordinate"},
-            "anchor": {"type": "string", "description": "Optional 'near_bot' or 'near_player'"},
+            "anchor": {"type": "string", "description": "Optional 'near_bot', 'near_player', 'ping', or landmark name"},
             "radius": {"type": "number", "description": "Ghost scan radius in tiles (default 32, max 96)"},
             "auto_supply": {"type": "boolean", "description": "Automatically fetch/smelt/mine/craft missing materials (default true)"},
             "supply_radius": {"type": "number", "description": "Supply search radius in tiles (default 64)"},
@@ -379,6 +457,157 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "get_team_status",
         "Inspect all active bots (roles, modes, positions, active tasks), open requests, and zone reservations.",
         {},
+    ),
+    _fn(
+        "connect_belts",
+        "Route and build a transport-belt line avoiding obstacles between two endpoints (landmarks, 'ping', 'near_bot', 'near_player', 'nearest:<entity>', or {x,y}).",
+        {
+            "from": {"description": "Start endpoint (landmark name, 'ping', 'near_bot', 'near_player', 'nearest:...', or {x,y})"},
+            "to": {"description": "Goal endpoint (landmark name, 'ping', 'near_bot', 'near_player', 'nearest:...', or {x,y})"},
+            "belt_name": {"type": "string", "description": "Belt entity prototype (default transport-belt)"},
+            "auto_supply": {"type": "boolean", "description": "Fetch/craft missing belts automatically (default true)"},
+            "queue": {"type": "boolean"},
+        },
+        required=["from", "to"],
+    ),
+    _fn(
+        "extend_power",
+        "Place a chain of electric poles connecting power between two endpoints/landmarks within wire reach.",
+        {
+            "from": {"description": "Start endpoint (landmark name, 'ping', 'near_bot', 'near_player', 'nearest:...', or {x,y})"},
+            "to": {"description": "Goal endpoint (landmark name, 'ping', 'near_bot', 'near_player', 'nearest:...', or {x,y})"},
+            "pole_name": {"type": "string", "description": "Electric pole prototype (default small-electric-pole)"},
+            "auto_supply": {"type": "boolean", "description": "Fetch/craft missing poles automatically (default true)"},
+            "queue": {"type": "boolean"},
+        },
+        required=["from", "to"],
+    ),
+    _fn(
+        "connect_pipes",
+        "Route and build a pipe line between two endpoints (e.g., from 'nearest:water', 'ping', or offshore pump to steam boilers).",
+        {
+            "from": {"description": "Start endpoint (landmark name, 'ping', 'near_bot', 'near_player', 'nearest:...', or {x,y})"},
+            "to": {"description": "Goal endpoint (landmark name, 'ping', 'near_bot', 'near_player', 'nearest:...', or {x,y})"},
+            "pipe_name": {"type": "string", "description": "Pipe prototype (default pipe)"},
+            "auto_supply": {"type": "boolean", "description": "Fetch/craft missing pipes automatically (default true)"},
+            "queue": {"type": "boolean"},
+        },
+        required=["from", "to"],
+    ),
+    _fn(
+        "repair_and_rebuild",
+        "Repair damaged friendly buildings using repair-packs and rebuild structures lost on_entity_died.",
+        {
+            "x": {"type": "number", "description": "Optional center X coordinate"},
+            "y": {"type": "number", "description": "Optional center Y coordinate"},
+            "landmark": {"type": "string", "description": "Optional named landmark center or 'ping'"},
+            "radius": {"type": "number", "description": "Search radius in tiles (default 48)"},
+            "auto_supply": {"type": "boolean", "description": "Fetch/craft missing repair packs or items (default true)"},
+            "queue": {"type": "boolean"},
+        },
+    ),
+    _fn(
+        "fortify_area",
+        "Build gun turrets at an anchor, ping, or landmark and load them with bullet ammunition.",
+        {
+            "x": {"type": "number", "description": "Optional anchor X coordinate"},
+            "y": {"type": "number", "description": "Optional anchor Y coordinate"},
+            "landmark": {"type": "string", "description": "Optional landmark name or 'ping' to fortify"},
+            "anchor": {"type": "string", "description": "Optional anchor ('near_player', 'ping', landmark name, etc.)"},
+            "turret_count": {"type": "integer", "description": "Target gun turrets in area (1..6, default 2)"},
+            "ammo_per_turret": {"type": "integer", "description": "Ammo rounds to load per turret (default 15)"},
+            "auto_supply": {"type": "boolean", "description": "Fetch/craft missing turrets and ammo (default true)"},
+            "queue": {"type": "boolean"},
+        },
+    ),
+    _fn(
+        "upgrade_area",
+        "Fast-replace/upgrade existing furnaces, belts, inserters, assemblers, chests, or poles in an area to newer unlocked tiers.",
+        {
+            "x": {"type": "number", "description": "Optional center X coordinate"},
+            "y": {"type": "number", "description": "Optional center Y coordinate"},
+            "landmark": {"type": "string", "description": "Optional landmark name or 'ping'"},
+            "anchor": {"type": "string", "description": "Optional anchor ('near_bot', 'near_player', 'ping', landmark name)"},
+            "radius": {"type": "number", "description": "Scan radius in tiles (default 32)"},
+            "category": {
+                "type": "string",
+                "enum": ["all", "belts", "furnaces", "assemblers", "inserters", "chests", "poles"],
+                "description": "Filter structure types to upgrade (default all)",
+            },
+            "from_entity": {"type": "string", "description": "Optional source prototype filter (e.g. stone-furnace)"},
+            "to_entity": {"type": "string", "description": "Optional target upgrade prototype (e.g. steel-furnace, fast-transport-belt)"},
+            "max_upgrades": {"type": "integer", "description": "Max structures to upgrade in one pass (default 60)"},
+            "auto_supply": {"type": "boolean", "description": "Automatically fetch/craft replacement structures (default true)"},
+            "queue": {"type": "boolean"},
+        },
+    ),
+    _fn(
+        "patrol_landmarks",
+        "Patrol between base landmarks or coordinates, engage biters along the route, repair damaged walls/structures, and refill turrets.",
+        {
+            "landmarks": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "List of landmark names or 'ping' waypoints (defaults to defense landmarks / all landmarks)",
+            },
+            "radius": {"type": "number", "description": "Engagement & service radius at each waypoint (default 20)"},
+            "dwell_ticks": {"type": "integer", "description": "Ticks to linger at each waypoint (default 120)"},
+            "ammo_per_turret": {"type": "integer", "description": "Target magazine count per turret (default 15)"},
+            "loops": {"type": "integer", "description": "Number of full patrol circuits (0 = continuous until stopped/new order, default 0)"},
+            "service_area": {"type": "boolean", "description": "Repair damaged buildings & refill turrets along patrol (default true)"},
+            "queue": {"type": "boolean"},
+        },
+    ),
+    _fn(
+        "recover_corpse",
+        "Walk safely back to this bot's dropped character corpse, wait if guarded while unarmed, recover items/armor, and re-equip best gear.",
+        {
+            "wait_ticks": {"type": "integer", "description": "Max ticks to wait at safe distance if unarmed enemies guard corpse (default 1800)"},
+            "queue": {"type": "boolean"},
+        },
+    ),
+    _fn(
+        "set_research",
+        "Start or queue a technology in Factorio research.",
+        {
+            "technology": {"type": "string", "description": "Exact technology prototype name (e.g. automation, logistics, steel-processing)"},
+            "replace": {"type": "boolean", "description": "Clear queue first and research immediately (default false)"},
+        },
+        required=["technology"],
+    ),
+    _fn(
+        "supply_labs",
+        "Fetch required science packs and load nearby research labs.",
+        {
+            "packs_per_lab": {"type": "integer", "description": "Target science packs per lab (default 10)"},
+            "radius": {"type": "number", "description": "Lab search radius (default 64)"},
+            "queue": {"type": "boolean"},
+        },
+    ),
+    _fn(
+        "set_landmark",
+        "Save or update a named persistent base landmark (e.g. 'armory', 'iron_mine', 'main_smelters') for easy reference later.",
+        {
+            "landmark_name": {"type": "string", "description": "Landmark name"},
+            "x": {"type": "number", "description": "Optional X coordinate (defaults to bot position)"},
+            "y": {"type": "number", "description": "Optional Y coordinate"},
+            "kind": {"type": "string", "description": "Optional category (mine, smelter, defense, armory, general)"},
+            "note": {"type": "string", "description": "Optional short note"},
+        },
+        required=["landmark_name"],
+    ),
+    _fn(
+        "list_landmarks",
+        "List all saved named base landmarks with coordinates and distances.",
+        {},
+    ),
+    _fn(
+        "delete_landmark",
+        "Delete a saved named base landmark.",
+        {
+            "landmark_name": {"type": "string", "description": "Name of landmark to delete"},
+        },
+        required=["landmark_name"],
     ),
     _fn(
         "stop",
@@ -449,6 +678,7 @@ def execute_tool_call(
                 goal=str(args.get("goal") or ""),
                 steps=raw_steps if isinstance(raw_steps, list) else [],
                 notes=str(args.get("notes") or ""),
+                source=("player" if issued_by else "autonomous"),
             )
         if call.name == "update_plan_step":
             return bot_memory.update_plan_step(
@@ -471,3 +701,392 @@ def execute_tool_call(
         return rcon.execute_json(rcon_cmd, payload)
     except (RconError, OSError) as exc:
         return {"ok": False, "error": "rcon_error", "detail": str(exc)}
+
+
+CORE_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_state",
+        "move_to",
+        "stop",
+        "set_mode",
+        "set_plan",
+        "update_plan_step",
+        "clear_plan",
+        "follow_player",
+        "scan_nearby_items",
+        "fetch_items",
+        "transfer_items",
+        "dump_excess",
+    }
+)
+
+CAPABILITY_GROUPS: dict[str, frozenset[str]] = {
+    "overview": frozenset({"get_factory_summary"}),
+    "vehicle": frozenset({"enter_vehicle", "exit_vehicle"}),
+    "combat": frozenset({"equip_gear", "pickup_items", "defend_area", "guard_player", "patrol_landmarks", "recover_corpse"}),
+    "mining_supply": frozenset(
+        {"mine_resource", "craft_item", "smelt_items", "refuel_machines", "pickup_items", "dump_excess"}
+    ),
+    "building_routing": frozenset(
+        {
+            "place_entity",
+            "build_module",
+            "build_outpost",
+            "resume_ghosts",
+            "analyze_bom",
+            "connect_belts",
+            "extend_power",
+            "connect_pipes",
+            "upgrade_area",
+            "get_factory_summary",
+        }
+    ),
+    "maintenance": frozenset({"repair_and_rebuild", "fortify_area"}),
+    "research": frozenset({"set_research", "supply_labs"}),
+    "landmarks": frozenset({"set_landmark", "list_landmarks", "delete_landmark"}),
+    "team": frozenset(
+        {"request_items", "fulfill_request", "list_requests", "cancel_request", "get_team_status"}
+    ),
+}
+
+ROLE_TOOL_PACKS: dict[str, frozenset[str]] = {
+    "builder": frozenset(
+        {
+            "get_factory_summary",
+            "build_module",
+            "build_outpost",
+            "resume_ghosts",
+            "analyze_bom",
+            "connect_belts",
+            "extend_power",
+            "connect_pipes",
+            "upgrade_area",
+            "craft_item",
+            "smelt_items",
+            "repair_and_rebuild",
+        }
+    ),
+    "engineer": frozenset(
+        {
+            "get_factory_summary",
+            "build_module",
+            "build_outpost",
+            "resume_ghosts",
+            "analyze_bom",
+            "connect_belts",
+            "extend_power",
+            "connect_pipes",
+            "upgrade_area",
+            "craft_item",
+            "smelt_items",
+            "repair_and_rebuild",
+        }
+    ),
+    "miner": frozenset(
+        {
+            "get_factory_summary",
+            "mine_resource",
+            "smelt_items",
+            "refuel_machines",
+            "connect_belts",
+            "extend_power",
+            "build_module",
+            "build_outpost",
+        }
+    ),
+    "logistics": frozenset(
+        {
+            "get_factory_summary",
+            "refuel_machines",
+            "pickup_items",
+            "supply_labs",
+            "fulfill_request",
+            "list_requests",
+            "get_team_status",
+        }
+    ),
+    "defender": frozenset(
+        {
+            "equip_gear",
+            "pickup_items",
+            "defend_area",
+            "guard_player",
+            "patrol_landmarks",
+            "recover_corpse",
+            "fortify_area",
+            "repair_and_rebuild",
+        }
+    ),
+    "general": frozenset(
+        {
+            "get_factory_summary",
+            "build_module",
+            "build_outpost",
+            "upgrade_area",
+            "mine_resource",
+            "craft_item",
+            "smelt_items",
+            "refuel_machines",
+            "equip_gear",
+            "pickup_items",
+            "defend_area",
+            "guard_player",
+            "repair_and_rebuild",
+        }
+    ),
+}
+
+TEAM_HELPER_TOOLS: frozenset[str] = frozenset({"request_items", "list_requests", "get_team_status"})
+
+GROUP_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "overview": (
+        "factory",
+        "summary",
+        "bottleneck",
+        "production",
+        "fabrik",
+        "fabriksstatus",
+        "produktion",
+        "flaskhals",
+    ),
+    "vehicle": (
+        "car",
+        "tank",
+        "spidertron",
+        "vehicle",
+        "drive",
+        "ride",
+        "board",
+        "seat",
+        "bil",
+        "stridsvagn",
+        "fordon",
+        "kör",
+        "åk",
+        "hoppa",
+        "kliv",
+    ),
+    "combat": (
+        "weapon",
+        "gun",
+        "pistol",
+        "shotgun",
+        "smg",
+        "rifle",
+        "turret",
+        "biter",
+        "enemy",
+        "enemies",
+        "attack",
+        "defend",
+        "guard",
+        "patrol",
+        "patrull",
+        "patrullera",
+        "rond",
+        "runda",
+        "corpse",
+        "recover",
+        "lik",
+        "utrustning",
+        "ammo",
+        "magazine",
+        "armor",
+        "fight",
+        "shoot",
+        "combat",
+        "pickup",
+        "vapen",
+        "hagelgevär",
+        "kulspruta",
+        "ammunition",
+        "skott",
+        "rustning",
+        "fiende",
+        "skjut",
+        "försvara",
+        "vakta",
+        "skydda",
+        "strid",
+        "plocka",
+        "kista",
+        "chest",
+    ),
+    "building_routing": (
+        "build",
+        "module",
+        "smelt",
+        "furnace",
+        "assembler",
+        "steam",
+        "power",
+        "electric",
+        "boiler",
+        "drill",
+        "blueprint",
+        "ghost",
+        "belt",
+        "pipe",
+        "pole",
+        "connect",
+        "extend",
+        "route",
+        "place",
+        "bom",
+        "missing",
+        "upgrade",
+        "uppgradera",
+        "byt ut",
+        "steel-furnace",
+        "fast-transport-belt",
+        "outpost",
+        "utpost",
+        "gruvutpost",
+        "smälteri",
+        "smelter",
+        "elugn",
+        "stålugn",
+        "kistor",
+        "bygg",
+        "modul",
+        "ugn",
+        "ritning",
+        "spöke",
+        "band",
+        "bälte",
+        "rör",
+        "stolpe",
+        "el",
+        "ström",
+        "dra",
+        "koppla",
+        "saknas",
+    ),
+    "mining_supply": (
+        "mine",
+        "ore",
+        "coal",
+        "stone",
+        "wood",
+        "tree",
+        "craft",
+        "smelt",
+        "fuel",
+        "refuel",
+        "furnace",
+        "pickup",
+        "bryt",
+        "gräv",
+        "malm",
+        "kol",
+        "sten",
+        "ved",
+        "träd",
+        "tillverka",
+        "crafta",
+        "bränsle",
+        "tanka",
+        "plocka",
+    ),
+    "maintenance": (
+        "repair",
+        "rebuild",
+        "damage",
+        "destroyed",
+        "turret",
+        "fortify",
+        "wall",
+        "laga",
+        "reparera",
+        "skadad",
+        "förstörd",
+        "befäst",
+        "kanon",
+    ),
+    "research": (
+        "research",
+        "tech",
+        "technology",
+        "science",
+        "pack",
+        "lab",
+        "forska",
+        "forskning",
+        "teknik",
+        "vetenskap",
+        "flaska",
+        "flaskor",
+        "labb",
+    ),
+    "landmarks": (
+        "landmark",
+        "bookmark",
+        "waypoint",
+        "plats",
+        "platser",
+        "landmärke",
+        "spara plats",
+    ),
+    "team": (
+        "request",
+        "fulfill",
+        "deliver",
+        "teammate",
+        "team",
+        "be om",
+        "beställ",
+        "förfrågan",
+        "leverera",
+        "lag",
+        "teamstatus",
+    ),
+}
+
+
+def select_tools(
+    role: str,
+    user_text: str = "",
+    *,
+    state: dict[str, Any] | None = None,
+    has_team: bool = False,
+    enabled: bool = True,
+) -> list[dict[str, Any]]:
+    """Select an additive subset of TOOL_DEFINITIONS for the bot's role and active intent."""
+    if not enabled:
+        return list(TOOL_DEFINITIONS)
+
+    norm_role = (role or "general").strip().lower()
+    allowed: set[str] = set(CORE_TOOLS)
+    allowed.update(ROLE_TOOL_PACKS.get(norm_role, ROLE_TOOL_PACKS["general"]))
+    if has_team:
+        allowed.update(TEAM_HELPER_TOOLS)
+        if norm_role == "logistics":
+            allowed.update(CAPABILITY_GROUPS["team"])
+
+    low = (user_text or "").lower()
+    if low:
+        for group_name, kws in GROUP_KEYWORDS.items():
+            if any(kw in low for kw in kws):
+                allowed.update(CAPABILITY_GROUPS[group_name])
+        if "teamrequests:" in low or "missing_materials" in low:
+            allowed.update(CAPABILITY_GROUPS["team"])
+        if "landmarks:" in low:
+            allowed.update(CAPABILITY_GROUPS["landmarks"])
+        if "maintenance alert" in low or "maint=dmg:" in low:
+            allowed.update(CAPABILITY_GROUPS["maintenance"])
+        if "research is idle" in low:
+            allowed.update(CAPABILITY_GROUPS["research"])
+        if "power satisfaction dropped" in low:
+            allowed.update(CAPABILITY_GROUPS["building_routing"])
+            allowed.update(CAPABILITY_GROUPS["mining_supply"])
+
+    if isinstance(state, dict):
+        if state.get("vehicle") is not None:
+            allowed.update(CAPABILITY_GROUPS["vehicle"])
+        if state.get("has_corpse"):
+            allowed.update(CAPABILITY_GROUPS["combat"])
+        combat = state.get("combat")
+        if isinstance(combat, dict) and combat.get("in_combat"):
+            allowed.update(CAPABILITY_GROUPS["combat"])
+
+    return [t for t in TOOL_DEFINITIONS if t["function"]["name"] in allowed]

@@ -239,7 +239,7 @@ def step_test_scenario(factorio_bin: Path, paths: dict[str, Path]) -> None:
     proc = run_factorio_cmd(
         factorio_bin,
         paths,
-        ["--test-scenario", "ai-companion/test-suite", "--test-ticks", "7300"],
+        ["--test-scenario", "ai-companion/test-suite", "--test-ticks", "15600"],
         timeout=120.0,
     )
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
@@ -790,6 +790,47 @@ def step_rcon_integration(factorio_bin: Path, paths: dict[str, Path]) -> None:
                 client.execute_json("ai_set_mode", {"bot_id": "ada", "mode": "autonomous"}).get("ok") is True,
                 "failed to re-enable ada before save/reload",
             )
+            # Verify overhead status + plan summary & clean spawn/despawn over RCON
+            st_set = client.execute_json(
+                "ai_set_status",
+                {"bot_id": "ada", "status": "Thinking...", "kind": "thinking", "plan": "Smelt iron (1/2)"},
+            )
+            assert_cond(
+                st_set.get("ok") is True and st_set.get("status_text") == "Thinking...",
+                f"ai_set_status failed: {st_set}",
+            )
+            st_chk = client.execute_json("ai_get_state", {"bot_id": "ada"})
+            assert_cond(
+                st_chk.get("status_text") == "Thinking..." and st_chk.get("plan_summary") == "Smelt iron (1/2)",
+                f"expected status_text/plan_summary in ai_get_state: {st_chk}",
+            )
+            assert_cond(
+                client.execute_json("ai_set_status", {"bot_id": "ada", "status": ""}).get("status_text") == "Idle",
+                "clearing ai_set_status should revert status_text to Idle",
+            )
+            sp_nova = client.execute_json("ai_spawn", {"name": "Nova", "role": "defender"})
+            assert_cond(sp_nova.get("ok") is True, f"ai_spawn Nova failed: {sp_nova}")
+            dsp_nova = client.execute_json("ai_despawn", {"bot_id": "nova"})
+            assert_cond(dsp_nova.get("ok") is True and dsp_nova.get("despawned") is True, f"ai_despawn Nova failed: {dsp_nova}")
+
+            # Verify Stage 2 landmarks + research/maintenance summary fields over RCON
+            lm_set = client.execute_json("ai_set_landmark", {"bot_id": "ada", "landmark_name": "armory", "x": 12.0, "y": -4.0, "kind": "armory"})
+            assert_cond(lm_set.get("ok") is True, f"ai_set_landmark failed: {lm_set}")
+            lm_list = client.execute_json("ai_list_landmarks", {"bot_id": "ada"})
+            assert_cond(
+                lm_list.get("ok") is True and any(m.get("id") == "armory" for m in as_list(lm_list.get("landmarks"))),
+                f"ai_list_landmarks missing armory: {lm_list}",
+            )
+            assert_cond(
+                client.execute_json("ai_delete_landmark", {"landmark_name": "armory"}).get("ok") is True,
+                "ai_delete_landmark armory failed",
+            )
+            fsum_v12 = client.execute_json("ai_get_factory_summary", {"bot_id": "ada"})
+            assert_cond(
+                isinstance(fsum_v12.get("research"), dict) and isinstance(fsum_v12.get("maintenance"), dict),
+                f"expected research and maintenance in ai_get_factory_summary: {fsum_v12}",
+            )
+            agent.close()
 
             # CLI subprocess smoke check: python3 -m bridge --mock-llm --max-cycles 2
             cli_proc = subprocess.run(

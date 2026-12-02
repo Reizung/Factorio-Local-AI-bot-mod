@@ -883,6 +883,724 @@ def test_milestone10_team_coordination_requests_and_autonomous_context() -> None
         clock=lambda: 100.0,
     )
     res = agent.step()
+    agent.close()
     assert res["autonomous_runs"] == 2
     assert any("TeamRequests: #1 open high ada: iron-plate x20" in p for p in seen_prompts)
     assert any(c[0] == "ai_fulfill_request" and c[1]["bot_id"] == "bob" for c in team_rcon.calls)
+
+
+def test_fast_path_matcher_and_multi_clause_fallthrough() -> None:
+    from bridge.fast_path import match_fast_path
+
+    # English & Swedish urgent single-intent orders match directly without LLM
+    fp_stop = match_fast_path("@all stop!", "Alice", {"x": 10, "y": -5}, bot_names=["Ada", "Bob"])
+    assert fp_stop is not None and fp_stop.tool_call.name == "stop"
+
+    fp_sv_stop = match_fast_path("Ada, stopp", "Alice", {"x": 10, "y": -5}, bot_names=["Ada"])
+    assert fp_sv_stop is not None and fp_sv_stop.tool_call.name == "stop"
+
+    fp_come = match_fast_path("@Ada come here", "Alice", {"x": 14.5, "y": -3.0}, bot_names=["Ada"])
+    assert fp_come is not None and fp_come.tool_call.name == "move_to"
+    assert fp_come.tool_call.arguments == {"x": 14.5, "y": -3.0}
+
+    fp_follow = match_fast_path("@Ada follow me!", "Alice", None, bot_names=["Ada"])
+    assert fp_follow is not None and fp_follow.tool_call.name == "follow_player"
+
+    fp_guard = match_fast_path("@Rex guard me", "Alice", None, bot_names=["Rex"])
+    assert fp_guard is not None and fp_guard.tool_call.name == "guard_player"
+
+    fp_auto = match_fast_path("@Ada autonomous", "Alice", None, bot_names=["Ada"])
+    assert fp_auto is not None and fp_auto.tool_call.arguments == {"mode": "autonomous"}
+
+    # Multi-clause or complex commands MUST fall through to LLM (return None)
+    assert match_fast_path("@Ada stop and follow me", "Alice", {"x": 1, "y": 2}, bot_names=["Ada"]) is None
+    assert match_fast_path("@Ada come here, then build smelting_column", "Alice", {"x": 1, "y": 2}, bot_names=["Ada"]) is None
+    assert match_fast_path("@Ada smelt 20 iron-plate", "Alice", {"x": 1, "y": 2}, bot_names=["Ada"]) is None
+
+
+def test_parallel_async_workers_preemption_and_status_lifecycle() -> None:
+    import threading
+    import time
+
+    from bridge.rcon import RconClient
+
+    # Verify RconClient exposes a re-entrant thread lock
+    rc = RconClient()
+    assert hasattr(rc, "_lock")
+
+    rcon = _FakeRcon()
+    rcon.bots["bob"]["mode"] = "autonomous"
+    rcon.bots["bob"]["role"] = "miner"
+
+    ada_started = threading.Event()
+    release_ada = threading.Event()
+    calls_lock = threading.Lock()
+    concurrent_active = [0]
+    max_concurrent = [0]
+
+    class _SlowParallelLLM:
+        def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            *,
+            think: bool | None = None,
+            num_predict: int | None = None,
+        ) -> Any:
+            from bridge.ollama import ChatResponse
+
+            user_txt = str(messages[-1].get("content") or "")
+            with calls_lock:
+                concurrent_active[0] += 1
+                if concurrent_active[0] > max_concurrent[0]:
+                    max_concurrent[0] = concurrent_active[0]
+            try:
+                if "pos=(0.0,0.0)" in user_txt:
+                    ada_started.set()
+                    release_ada.wait(timeout=2.0)
+                    return ChatResponse(content="", tool_calls=[ToolCall("craft_item", {"recipe_name": "iron-gear-wheel", "count": 1})])
+                time.sleep(0.05)
+                if messages[-1].get("role") == "tool":
+                    return ChatResponse(content="", tool_calls=[])
+                return ChatResponse(content="", tool_calls=[ToolCall("mine_resource", {"resource_name": "coal", "count": 3})])
+            finally:
+                with calls_lock:
+                    concurrent_active[0] -= 1
+
+    cfg = BridgeConfig(autonomous_interval=20.0, fast_path_enabled=True, max_workers=4, callout_cooldown=120.0)
+    agent = BridgeAgent(config=cfg, rcon=rcon, llm=_SlowParallelLLM(), clock=lambda: 100.0)
+    try:
+        # Dispatch both Ada and Bob concurrently
+        step_res = agent.step_async()
+        assert step_res["autonomous_runs"] == 2
+        assert ada_started.wait(timeout=1.5)
+
+        # While Ada is still blocked waiting on slow Ollama, urgent @Ada stop executes immediately on fast-path!
+        rcon.chat_messages = [
+            {
+                "id": 1,
+                "tick": 100,
+                "player_index": 1,
+                "player_name": "Alice",
+                "position": {"x": 5, "y": 5},
+                "message": "@Ada stop",
+                "addressed_bots": ["ada"],
+            }
+        ]
+        chat_res = agent.step_async()
+        assert chat_res["chat_handled"] == 1
+        assert agent.stats["fast_path_handled"] == 1
+        assert any(c[0] == "ai_stop" and c[1].get("bot_id") == "ada" for c in rcon.calls)
+
+        # Now release Ada's slow autonomous LLM response -> must be discarded as stale (no ai_craft_item sent!)
+        release_ada.set()
+        agent.close()
+
+        assert max_concurrent[0] >= 2
+        assert not any(c[0] == "ai_craft_item" for c in rcon.calls)
+        assert any(c[0] == "ai_mine_resource" and c[1].get("bot_id") == "bob" for c in rcon.calls)
+        status_calls = [c[1] for c in rcon.calls if c[0] == "ai_set_status"]
+        assert any(s.get("status") == "Thinking..." for s in status_calls)
+        assert any(s.get("status") == "" for s in status_calls)
+    finally:
+        release_ada.set()
+        agent.close()
+
+
+def test_role_personas_and_situational_callouts() -> None:
+    from bridge.memory import ROLE_PERSONAS
+
+    for role_name in ("builder", "miner", "logistics", "defender", "general"):
+        assert role_name in ROLE_PERSONAS
+        p = build_system_prompt("Ada", role_name)
+        assert "Personality:" in p
+
+    class _BrownoutRcon(_FakeRcon):
+        def execute_json(self, command: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+            if command == "ai_get_factory_summary":
+                self.calls.append((command, payload))
+                return {
+                    "ok": True,
+                    "power": {"production_kw": 900, "consumption_kw": 1200, "satisfaction": 0.65},
+                    "production": [],
+                    "nearest_resources": {},
+                    "entity_counts": {},
+                }
+            return super().execute_json(command, payload)
+
+    now = [100.0]
+    rcon = _BrownoutRcon()
+    seen_prompts: list[str] = []
+
+    def on_auto(prompt: str) -> ToolCall | None:
+        seen_prompts.append(prompt)
+        return None
+
+    agent = BridgeAgent(
+        config=BridgeConfig(autonomous_interval=10.0, callout_cooldown=120.0),
+        rcon=rcon,
+        llm=MockLLMClient(autonomous_action=on_auto),
+        clock=lambda: now[0],
+    )
+    try:
+        res1 = agent.step()
+        assert res1["autonomous_runs"] == 1
+        assert agent.stats["callouts"] == 1
+        assert "SituationalAlert: Factory power satisfaction dropped to 65%" in seen_prompts[0]
+
+        # Within cooldown (now + 30s < 120s), no second callout fires
+        now[0] += 30.0
+        agent.step()
+        assert agent.stats["callouts"] == 1
+        assert "SituationalAlert:" not in seen_prompts[1]
+    finally:
+        agent.close()
+
+
+def test_stage2_routing_maintenance_research_and_landmarks() -> None:
+    from bridge.agent import format_factory_summary_compact, format_landmarks_compact, format_task_result_compact
+
+    tool_names = {t["function"]["name"] for t in TOOL_DEFINITIONS}
+    assert {
+        "connect_belts",
+        "extend_power",
+        "connect_pipes",
+        "repair_and_rebuild",
+        "fortify_area",
+        "set_research",
+        "supply_labs",
+        "set_landmark",
+        "list_landmarks",
+        "delete_landmark",
+    }.issubset(tool_names)
+
+    assert (
+        format_task_result_compact(
+            {"type": "repair_and_rebuild", "status": "completed", "details": {"repaired": 3, "rebuilt": 1}}
+        )
+        == "repair_and_rebuild:completed(repaired=3,rebuilt=1)"
+    )
+    assert (
+        format_task_result_compact(
+            {"type": "fortify_area", "status": "completed", "details": {"turrets_built": 2, "ammo_loaded": 30}}
+        )
+        == "fortify_area:completed(turrets=2,ammo=30)"
+    )
+    assert (
+        format_task_result_compact(
+            {"type": "supply_labs", "status": "completed", "details": {"packs_loaded": 20}}
+        )
+        == "supply_labs:completed(packs_loaded=20)"
+    )
+
+    f_str = format_factory_summary_compact(
+        {
+            "ok": True,
+            "power": {"production_kw": 900, "consumption_kw": 300, "satisfaction": 1.0},
+            "production": [],
+            "nearest_resources": {},
+            "entity_counts": {},
+            "research": {"current": None, "labs": 2, "available": ["automation", "logistics"]},
+            "maintenance": {"damaged_count": 2, "destroyed_count": 1},
+        }
+    )
+    assert "tech=none labs=2 avail=[automation,logistics]" in f_str
+    assert "maint=dmg:2/lost:1" in f_str
+
+    assert (
+        format_landmarks_compact(
+            {"ok": True, "landmarks": [{"name": "armory", "position": {"x": 12, "y": -4}}]}
+        )
+        == "armory@(12,-4)"
+    )
+
+    mock = MockLLMClient()
+    r_belt = mock.chat(
+        [{"role": "user", "content": "Sender: Alice\nMessage: @Ada connect belts from iron_mine to main_smelters"}],
+        TOOL_DEFINITIONS,
+    )
+    assert len(r_belt.tool_calls) == 1
+    assert r_belt.tool_calls[0].name == "connect_belts"
+    assert r_belt.tool_calls[0].arguments == {"from": "iron_mine", "to": "main_smelters"}
+
+    r_rep = mock.chat(
+        [{"role": "user", "content": "Sender: Alice\nSenderPos: (8, -2)\nMessage: @Ada repair base"}],
+        TOOL_DEFINITIONS,
+    )
+    assert len(r_rep.tool_calls) == 1 and r_rep.tool_calls[0].name == "repair_and_rebuild"
+
+    r_res = mock.chat(
+        [{"role": "user", "content": "Sender: Alice\nMessage: @Ada research automation"}],
+        TOOL_DEFINITIONS,
+    )
+    assert len(r_res.tool_calls) == 1
+    assert r_res.tool_calls[0].name == "set_research"
+    assert r_res.tool_calls[0].arguments == {"technology": "automation"}
+
+    r_lm = mock.chat(
+        [{"role": "user", "content": "Sender: Alice\nSenderPos: (5, 9)\nMessage: @Ada save landmark armory"}],
+        TOOL_DEFINITIONS,
+    )
+    assert len(r_lm.tool_calls) == 1
+    assert r_lm.tool_calls[0].name == "set_landmark"
+    assert r_lm.tool_calls[0].arguments == {"landmark_name": "armory", "x": 5.0, "y": 9.0}
+
+    class _Stage2Rcon(_FakeRcon):
+        def execute_json(self, command: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+            if command == "ai_list_landmarks":
+                self.calls.append((command, payload))
+                return {"ok": True, "landmarks": [{"name": "armory", "position": {"x": 12, "y": -4}}]}
+            if command == "ai_get_factory_summary":
+                self.calls.append((command, payload))
+                return {
+                    "ok": True,
+                    "power": {"production_kw": 900, "consumption_kw": 300, "satisfaction": 1.0},
+                    "production": [],
+                    "nearest_resources": {},
+                    "entity_counts": {},
+                    "research": {"current": None, "labs": 2, "available": ["automation"]},
+                    "maintenance": {"damaged_count": 3, "destroyed_count": 1},
+                }
+            return super().execute_json(command, payload)
+
+    seen_prompts: list[str] = []
+
+    def on_auto(prompt: str) -> ToolCall | None:
+        seen_prompts.append(prompt)
+        return None
+
+    agent = BridgeAgent(
+        config=BridgeConfig(autonomous_interval=10.0, callout_cooldown=120.0),
+        rcon=_Stage2Rcon(),
+        llm=MockLLMClient(autonomous_action=on_auto),
+        clock=lambda: 100.0,
+    )
+    try:
+        res = agent.step()
+        assert res["autonomous_runs"] == 1
+        assert agent.stats["callouts"] == 1
+        assert "Landmarks: armory@(12,-4)" in seen_prompts[0]
+        assert "Base maintenance alert: 3 damaged and 1 destroyed" in seen_prompts[0]
+    finally:
+        agent.close()
+
+
+def test_stage3_dynamic_tool_filtering_preserves_cross_role_intent() -> None:
+    from bridge.tools import select_tools
+
+    all_tools = select_tools("builder", "", enabled=False)
+    assert len(all_tools) == len(TOOL_DEFINITIONS) == 46
+
+    # Routine autonomous turns receive focused role subsets (far smaller than all 46 tools)
+    builder_auto = select_tools("builder", "Goal: Expand iron", has_team=False, enabled=True)
+    builder_names = {t["function"]["name"] for t in builder_auto}
+    assert 15 <= len(builder_auto) <= 27
+    assert {"build_module", "build_outpost", "connect_belts", "repair_and_rebuild", "upgrade_area", "get_factory_summary"}.issubset(builder_names)
+    assert "fortify_area" not in builder_names and "set_research" not in builder_names
+
+    defender_auto = select_tools("defender", "", has_team=False, enabled=True)
+    defender_names = {t["function"]["name"] for t in defender_auto}
+    assert len(defender_auto) <= 22
+    assert {"equip_gear", "defend_area", "guard_player", "fortify_area"}.issubset(defender_names)
+    assert "smelt_items" not in defender_names
+
+    # Cross-role natural chat requests dynamically unlock matching capability groups!
+    cross_combat = select_tools(
+        "builder",
+        "Ada, i kistan bredvid mig ligger ett hagelgevär, ta det och skjut biters",
+        enabled=True,
+    )
+    cross_combat_names = {t["function"]["name"] for t in cross_combat}
+    assert {"scan_nearby_items", "fetch_items", "equip_gear", "defend_area", "guard_player"}.issubset(cross_combat_names)
+
+    cross_research = select_tools(
+        "defender",
+        "Rex, please research automation and supply labs with science packs",
+        enabled=True,
+    )
+    cross_research_names = {t["function"]["name"] for t in cross_research}
+    assert {"set_research", "supply_labs"}.issubset(cross_research_names)
+
+    # State signal: bot in vehicle unlocks vehicle tools even on defender
+    in_car = select_tools("defender", "", state={"vehicle": {"name": "car"}}, enabled=True)
+    assert {"enter_vehicle", "exit_vehicle"}.issubset({t["function"]["name"] for t in in_car})
+
+
+def test_stage3_openai_compat_backend_and_reasoning_fallback() -> None:
+    from bridge.openai_compat import OpenAICompatClient, normalize_chat_completions_url
+
+    assert normalize_chat_completions_url("https://api.openai.com/v1") == "https://api.openai.com/v1/chat/completions"
+    assert (
+        normalize_chat_completions_url("https://generativelanguage.googleapis.com/v1beta/openai")
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        normalize_chat_completions_url("https://openrouter.ai/api/v1/chat/completions")
+        == "https://openrouter.ai/api/v1/chat/completions"
+    )
+
+    client = OpenAICompatClient(
+        url="https://api.openai.com/v1",
+        model="gpt-4o-mini",
+        api_key="sk-test-secret",
+        think=True,
+        reasoning_effort="medium",
+    )
+
+    messages = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "check state"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "get_state", "arguments": {}}}],
+        },
+        {"role": "tool", "name": "get_state", "content": '{"ok":true}'},
+    ]
+
+    captured_reqs: list[tuple[dict[str, str], dict[str, Any]]] = []
+
+    def fake_urlopen(req: Any, timeout: float = 0) -> _FakeHTTPResponse:
+        import urllib.error
+
+        headers = {k.lower(): v for k, v in req.header_items()}
+        body = json.loads(req.data.decode("utf-8"))
+        captured_reqs.append((headers, body))
+        if len(captured_reqs) == 1:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"error":{"message":"Unsupported parameter: reasoning_effort"}}'),
+            )
+        return _FakeHTTPResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "content": "Checking now.",
+                            "reasoning_content": "verified state",
+                            "tool_calls": [
+                                {
+                                    "id": "call_srv_1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "move_to",
+                                        "arguments": '{"x":3,"y":-4}',
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        resp = client.chat(messages, [{"type": "function", "function": {"name": "move_to"}}], think=True, num_predict=1024)
+
+    assert len(captured_reqs) == 2
+    hdrs0, body0 = captured_reqs[0]
+    assert hdrs0["authorization"] == "Bearer sk-test-secret"
+    assert body0["reasoning_effort"] == "medium"
+    assert body0["max_tokens"] == 1024
+    # Converted assistant tool_calls carry id + JSON arguments, paired with tool_call_id on tool msg
+    assert body0["messages"][2]["tool_calls"][0]["id"] == "call_1"
+    assert body0["messages"][2]["tool_calls"][0]["function"]["arguments"] == "{}"
+    assert body0["messages"][3]["tool_call_id"] == "call_1"
+    # Second request dropped reasoning_effort after HTTP 400 fallback
+    assert "reasoning_effort" not in captured_reqs[1][1]
+    assert resp.content == "Checking now."
+    assert resp.thinking == "verified state"
+    assert len(resp.tool_calls) == 1
+    assert resp.tool_calls[0].name == "move_to"
+    assert resp.tool_calls[0].arguments == {"x": 3, "y": -4}
+
+
+def test_stage3_config_and_hybrid_dual_model_dispatch(tmp_path: Path, monkeypatch: Any) -> None:
+    from bridge.main import build_chat_backend
+    from bridge.openai_compat import OpenAICompatClient
+
+    for var in (
+        "DYNAMIC_TOOLS_ENABLED",
+        "LLM_BACKEND",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_KEY",
+        "OPENAI_MODEL",
+        "OPENAI_REASONING_EFFORT",
+        "PLANNER_LLM_BACKEND",
+        "PLANNER_LLM_URL",
+        "PLANNER_LLM_MODEL",
+        "PLANNER_LLM_API_KEY",
+        "PLANNER_LLM_REASONING_EFFORT",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "DYNAMIC_TOOLS_ENABLED=false\n"
+        "LLM_BACKEND=ollama\n"
+        "OLLAMA_MODEL=gemma4:12b\n"
+        "PLANNER_LLM_BACKEND=openai\n"
+        "PLANNER_LLM_URL=https://openrouter.ai/api/v1\n"
+        "PLANNER_LLM_MODEL=openai/o3-mini\n"
+        "PLANNER_LLM_API_KEY=sk-or-test\n"
+        "PLANNER_LLM_REASONING_EFFORT=high\n",
+        encoding="utf-8",
+    )
+    cfg = BridgeConfig.from_env_and_args([], env_file=env_file)
+    assert cfg.dynamic_tools_enabled is False
+    assert cfg.llm_backend == "ollama"
+    assert cfg.planner_backend == "openai"
+
+    primary = build_chat_backend(cfg, planner=False)
+    planner = build_chat_backend(cfg, planner=True)
+    assert isinstance(primary, OllamaClient)
+    assert isinstance(planner, OpenAICompatClient)
+    assert planner.model == "openai/o3-mini"
+    assert planner.api_key == "sk-or-test"
+    assert planner.reasoning_effort == "high"
+
+    # Verify hybrid routing: chat -> fast chat_llm; autonomous -> planner_llm (with trimmed tools when enabled)
+    now = [100.0]
+    rcon = _FakeRcon()
+    rcon.bots["ada"]["role"] = "builder"
+    chat_llm = MockLLMClient()
+    planner_calls: list[int] = []
+
+    class _RecordingPlannerLLM:
+        def chat(
+            self,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]],
+            *,
+            think: bool | None = None,
+            num_predict: int | None = None,
+        ) -> Any:
+            from bridge.ollama import ChatResponse
+
+            planner_calls.append(len(tools))
+            return ChatResponse(content="", tool_calls=[])
+
+    agent = BridgeAgent(
+        config=BridgeConfig(autonomous_interval=10.0, dynamic_tools_enabled=True, fast_path_enabled=False),
+        rcon=rcon,
+        llm=chat_llm,
+        planner_llm=_RecordingPlannerLLM(),
+        clock=lambda: now[0],
+    )
+    try:
+        rcon.chat_messages = [
+            {
+                "id": 1,
+                "tick": 10,
+                "player_index": 1,
+                "player_name": "Alice",
+                "position": {"x": 2, "y": 2},
+                "message": "@Ada status",
+                "addressed_bots": ["ada"],
+            }
+        ]
+        res_chat = agent.step()
+        assert res_chat["chat_handled"] == 1
+        assert len(chat_llm.calls) == 2  # tool request + final summary
+        assert len(planner_calls) == 0
+
+        res_auto = agent.step()
+        assert res_auto["autonomous_runs"] == 1
+        assert len(planner_calls) == 1
+        assert planner_calls[0] < len(TOOL_DEFINITIONS)
+    finally:
+        agent.close()
+
+
+def test_v14_pings_fast_path_alerts_and_tools() -> None:
+    from bridge.fast_path import match_fast_path
+    from bridge.tools import CORE_TOOLS, select_tools
+
+    # 1. dump_excess is always in CORE_TOOLS
+    assert "dump_excess" in CORE_TOOLS
+
+    # 2. PingPos / LastPingPos chat prompt formatting
+    prompt_inline = BridgeAgent._build_chat_prompt(
+        {
+            "player_name": "Alice",
+            "player_index": 1,
+            "position": {"x": 0, "y": 0},
+            "ping_position": {"x": 42.5, "y": -18.0},
+            "message": "@Ada [gps=42.5,-18.0] build here",
+        },
+        {"mode": "autonomous", "valid": True, "position": {"x": 1, "y": 2}, "inventory": []},
+    )
+    assert "PingPos: (42.5, -18.0)" in prompt_inline
+
+    prompt_last = BridgeAgent._build_chat_prompt(
+        {
+            "player_name": "Alice",
+            "player_index": 1,
+            "position": {"x": 0, "y": 0},
+            "last_ping": {"position": {"x": 10.0, "y": 20.0}, "age_ticks": 300},
+            "message": "@Ada defend there",
+        },
+        {"mode": "autonomous", "valid": True, "position": {"x": 1, "y": 2}, "inventory": []},
+    )
+    assert "LastPingPos: (10.0, 20.0) (5s ago)" in prompt_last
+
+    # 3. Fast-path inline GPS move vs complex LLM delegation + dump junk
+    fp_ping = match_fast_path("@Ada [gps=15,-22] kom hit", "Alice", {"x": 0, "y": 0}, bot_names=["Ada"], ping_pos={"x": 15.0, "y": -22.0})
+    assert fp_ping is not None
+    assert fp_ping.tool_call.name == "move_to"
+    assert fp_ping.tool_call.arguments == {"x": 15.0, "y": -22.0}
+
+    fp_complex = match_fast_path("@Ada [gps=15,-22] bygg smältverk här", "Alice", {"x": 0, "y": 0}, bot_names=["Ada"], ping_pos={"x": 15.0, "y": -22.0})
+    assert fp_complex is None
+
+    fp_dump = match_fast_path("Ada, dumpa skräp", "Alice", {"x": 0, "y": 0}, bot_names=["Ada"])
+    assert fp_dump is not None
+    assert fp_dump.tool_call.name == "dump_excess"
+
+    # 4. select_tools keywords & has_corpse state signal
+    def _names(subset: list[dict[str, Any]]) -> set[str]:
+        return {t["function"]["name"] for t in subset}
+
+    assert "upgrade_area" in _names(select_tools("miner", "uppgradera ugnar och band", enabled=True))
+    assert "patrol_landmarks" in _names(select_tools("general", "patrullera våra landmärken", enabled=True))
+    assert "recover_corpse" in _names(select_tools("builder", "", state={"has_corpse": True}, enabled=True))
+
+    # 5. format_bot_state_compact & situational alerts for low slots / corpse
+    compact = format_bot_state_compact(
+        {
+            "mode": "autonomous",
+            "valid": True,
+            "position": {"x": 0, "y": 0},
+            "inventory_free_slots": 4,
+            "inventory_total_slots": 80,
+            "has_corpse": True,
+            "corpse_position": {"x": -30, "y": 12},
+            "inventory": [],
+        }
+    )
+    assert "free_slots=4/80" in compact
+    assert "corpse=(-30,12)" in compact
+
+    rcon = _FakeRcon()
+    agent = BridgeAgent(BridgeConfig(callout_cooldown=60.0), rcon, MockLLMClient())
+    try:
+        alert_corpse = agent._build_situational_alert(
+            "rex",
+            "defender",
+            {"valid": True, "has_corpse": True, "corpse_position": {"x": -10, "y": 5}, "combat": {"in_combat": False}},
+            {"ok": True},
+            "autonomous",
+            None,
+        )
+        assert alert_corpse is not None and "recover_corpse" in alert_corpse
+
+        alert_bag = agent._build_situational_alert(
+            "ada",
+            "builder",
+            {"valid": True, "inventory_free_slots": 3, "inventory_total_slots": 80, "combat": {"in_combat": False}},
+            {"ok": True},
+            "autonomous",
+            None,
+        )
+        assert alert_bag is not None and "unfiltered chests" in alert_bag
+    finally:
+        agent.close()
+
+    # 6. MockLLMClient handles v1.4 commands deterministically
+    mock = MockLLMClient()
+    r_dump = mock.chat([{"role": "user", "content": "Message: dumpa skräp"}], TOOL_DEFINITIONS)
+    assert r_dump.tool_calls and r_dump.tool_calls[0].name == "dump_excess"
+
+    r_upg = mock.chat(
+        [{"role": "user", "content": "PingPos: (25.0, -14.0) (inline map ping)\nMessage: uppgradera här"}],
+        TOOL_DEFINITIONS,
+    )
+    assert r_upg.tool_calls and r_upg.tool_calls[0].name == "upgrade_area"
+    assert r_upg.tool_calls[0].arguments == {"x": 25.0, "y": -14.0}
+
+    r_pat = mock.chat([{"role": "user", "content": "Message: patrullera"}], TOOL_DEFINITIONS)
+    assert r_pat.tool_calls and r_pat.tool_calls[0].name == "patrol_landmarks"
+
+    r_corpse = mock.chat([{"role": "user", "content": "Message: hämta lik"}], TOOL_DEFINITIONS)
+    assert r_corpse.tool_calls and r_corpse.tool_calls[0].name == "recover_corpse"
+
+
+def test_v15_outpost_tools_and_manual_plan_continuation() -> None:
+    from bridge.ollama import ChatResponse
+    from bridge.tools import execute_tool_call, select_tools
+
+    # 1. Dynamic tool filter includes build_outpost on Swedish/English outpost keywords
+    names_miner = {t["function"]["name"] for t in select_tools("logistics", "etablera en gruvutpost med smälteri och kistor", enabled=True)}
+    assert "build_outpost" in names_miner
+
+    # 2. MockLLMClient parses Swedish outpost request with PingPos, defense & smelting
+    mock = MockLLMClient()
+    resp = mock.chat(
+        [{"role": "user", "content": "PingPos: (30.0, -40.0) (inline map ping)\nMessage: etablera en liten utpost med smälteri, kistor och försvar"}],
+        TOOL_DEFINITIONS,
+    )
+    assert resp.tool_calls and resp.tool_calls[0].name == "build_outpost"
+    assert resp.tool_calls[0].arguments["anchor"] == "ping"
+    assert resp.tool_calls[0].arguments["size"] == "small"
+    assert resp.tool_calls[0].arguments["include_smelting"] is True
+    assert resp.tool_calls[0].arguments["include_chests"] is True
+    assert resp.tool_calls[0].arguments["include_defense"] is True
+
+    # 3. Player-initiated plans continue via [EVENT] even in manual mode, then stay idle once cleared
+    rcon = _FakeRcon()
+    rcon.bots["ada"]["mode"] = "manual"
+    rcon.bots["bob"]["mode"] = "manual"
+    now = [100.0]
+    event_prompts: list[str] = []
+
+    class _ManualPlanLLM:
+        def chat(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]], *, think: Any = None, num_predict: Any = None) -> ChatResponse:
+            last = str(messages[-1].get("content") or "")
+            if last.startswith("[EVENT]"):
+                event_prompts.append(last)
+            return ChatResponse(content="", tool_calls=[])
+
+    agent = BridgeAgent(
+        BridgeConfig(autonomous_interval=5.0, event_replan_cooldown=0.0, fast_path_enabled=False),
+        rcon,
+        _ManualPlanLLM(),
+        clock=lambda: now[0],
+    )
+    try:
+        # Step 1: manual bot without a player plan does NOT run autonomous or event turns
+        rcon.bots["bob"]["last_task_result"] = {"task_id": 1, "type": "move_to", "status": "completed", "tick": 10}
+        res_idle = agent.step()
+        assert res_idle["autonomous_runs"] == 0 and res_idle["event_replans"] == 0
+
+        # Step 2: create a player-issued plan on bob
+        mem = agent.memory.get_or_create("bob", "Bob", "miner")
+        execute_tool_call(
+            rcon,
+            "bob",
+            ToolCall("set_plan", {"goal": "Build outpost", "steps": ["Build drills", "Add chests"]}),
+            issued_by="Alice",
+            bot_memory=mem,
+        )
+        assert mem.has_unfinished_player_plan() is True
+
+        # New task completion event while in manual mode triggers [EVENT] continuation!
+        rcon.bots["bob"]["last_task_result"] = {"task_id": 2, "type": "build_module", "status": "completed", "tick": 25}
+        now[0] = 110.0
+        res_cont = agent.step()
+        assert res_cont["event_replans"] == 1
+        assert len(event_prompts) == 1
+        assert "Manual mode:" in event_prompts[0]
+
+        # Once player plan is cleared, periodic ticks stay silent in manual mode
+        execute_tool_call(rcon, "bob", ToolCall("clear_plan", {"reason": "done"}), issued_by="Alice", bot_memory=mem)
+        assert mem.has_unfinished_player_plan() is False
+        rcon.bots["bob"]["last_task_result"] = {"task_id": 3, "type": "fortify_area", "status": "completed", "tick": 40}
+        now[0] = 120.0
+        res_after = agent.step()
+        assert res_after["autonomous_runs"] == 0 and res_after["event_replans"] == 0
+    finally:
+        agent.close()

@@ -62,6 +62,14 @@ def _clamp_num_predict(val: int) -> int:
     return val
 
 
+def _clamp_workers(val: int) -> int:
+    if val < 1:
+        return 1
+    if val > 16:
+        return 16
+    return val
+
+
 @dataclass
 class BridgeConfig:
     """Runtime settings for the Factorio AI Companion Python bridge."""
@@ -80,9 +88,25 @@ class BridgeConfig:
     ollama_keep_alive: str = "30m"
     ollama_timeout: float = 60.0
 
+    llm_backend: str = "ollama"
+    openai_base_url: str = "https://api.openai.com/v1/chat/completions"
+    openai_api_key: str = ""
+    openai_model: str = ""
+    openai_reasoning_effort: str = ""
+
+    planner_backend: str = ""
+    planner_url: str = ""
+    planner_model: str = ""
+    planner_api_key: str = ""
+    planner_reasoning_effort: str = ""
+
     poll_interval: float = 0.5
     autonomous_interval: float = 20.0
     event_replan_cooldown: float = 2.0
+    callout_cooldown: float = 120.0
+    fast_path_enabled: bool = True
+    dynamic_tools_enabled: bool = True
+    max_workers: int = 4
     max_history_messages: int = 24
 
     @property
@@ -112,7 +136,21 @@ class BridgeConfig:
         parser.add_argument("--port", type=int, default=None, help="Factorio RCON port")
         parser.add_argument("--password", default=None, help="Factorio RCON password")
         parser.add_argument("--ollama-url", default=None, help="Ollama /api/chat endpoint URL")
-        parser.add_argument("--model", default=None, help="Ollama model name")
+        parser.add_argument("--model", default=None, help="Primary LLM model name")
+        parser.add_argument(
+            "--backend",
+            choices=("ollama", "openai"),
+            default=None,
+            help="Primary LLM backend ('ollama' or OpenAI-compatible 'openai', default: ollama)",
+        )
+        parser.add_argument("--openai-url", default=None, help="OpenAI-compatible /chat/completions URL")
+        parser.add_argument("--planner-model", default=None, help="Optional separate heavy model for [AUTONOMOUS]/[EVENT] turns")
+        parser.add_argument(
+            "--dynamic-tools",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Enable additive per-role/intent tool filtering (default: true)",
+        )
         parser.add_argument(
             "--think",
             action=argparse.BooleanOptionalAction,
@@ -152,6 +190,24 @@ class BridgeConfig:
             type=float,
             default=None,
             help="Minimum seconds between event-triggered replans per bot (default: 2.0)",
+        )
+        parser.add_argument(
+            "--callout-cooldown",
+            type=float,
+            default=None,
+            help="Minimum seconds between situational alerts per bot (default: 120.0)",
+        )
+        parser.add_argument(
+            "--fast-path",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Enable or disable rule-based fast-path for urgent chat orders (default: true)",
+        )
+        parser.add_argument(
+            "--max-workers",
+            type=int,
+            default=None,
+            help="Max parallel worker threads for per-bot LLM turns (1..16, default: 4)",
         )
         parser.add_argument("--max-history", type=int, default=None, help="Max non-system history messages per bot")
         parser.add_argument("--mock-llm", action="store_true", help="Use deterministic offline mock LLM")
@@ -235,6 +291,31 @@ class BridgeConfig:
                 if args.ollama_timeout is not None
                 else float(get_val("OLLAMA_TIMEOUT", str(defaults.ollama_timeout)))
             ),
+            llm_backend=(
+                args.backend
+                if args.backend is not None
+                else get_val("LLM_BACKEND", defaults.llm_backend).strip().lower()
+            ),
+            openai_base_url=(
+                args.openai_url
+                if args.openai_url is not None
+                else (
+                    get_val("OPENAI_BASE_URL", "")
+                    or get_val("LLM_API_URL", defaults.openai_base_url)
+                )
+            ),
+            openai_api_key=get_val("OPENAI_API_KEY", "") or get_val("LLM_API_KEY", defaults.openai_api_key),
+            openai_model=get_val("OPENAI_MODEL", "") or get_val("LLM_MODEL", defaults.openai_model),
+            openai_reasoning_effort=get_val("OPENAI_REASONING_EFFORT", defaults.openai_reasoning_effort),
+            planner_backend=get_val("PLANNER_LLM_BACKEND", defaults.planner_backend).strip().lower(),
+            planner_url=get_val("PLANNER_LLM_URL", defaults.planner_url),
+            planner_model=(
+                args.planner_model
+                if args.planner_model is not None
+                else get_val("PLANNER_LLM_MODEL", defaults.planner_model)
+            ),
+            planner_api_key=get_val("PLANNER_LLM_API_KEY", defaults.planner_api_key),
+            planner_reasoning_effort=get_val("PLANNER_LLM_REASONING_EFFORT", defaults.planner_reasoning_effort),
             poll_interval=(
                 args.poll_interval
                 if args.poll_interval is not None
@@ -250,6 +331,27 @@ class BridgeConfig:
                 args.event_replan_cooldown
                 if args.event_replan_cooldown is not None
                 else float(get_val("EVENT_REPLAN_COOLDOWN", str(defaults.event_replan_cooldown))),
+            ),
+            callout_cooldown=max(
+                0.0,
+                args.callout_cooldown
+                if args.callout_cooldown is not None
+                else float(get_val("CALLOUT_COOLDOWN", str(defaults.callout_cooldown))),
+            ),
+            fast_path_enabled=(
+                args.fast_path
+                if args.fast_path is not None
+                else parse_bool(get_val("FAST_PATH_ENABLED", str(defaults.fast_path_enabled)))
+            ),
+            dynamic_tools_enabled=(
+                args.dynamic_tools
+                if args.dynamic_tools is not None
+                else parse_bool(get_val("DYNAMIC_TOOLS_ENABLED", str(defaults.dynamic_tools_enabled)))
+            ),
+            max_workers=_clamp_workers(
+                args.max_workers
+                if args.max_workers is not None
+                else int(get_val("BRIDGE_MAX_WORKERS", str(defaults.max_workers)))
             ),
             max_history_messages=(
                 args.max_history

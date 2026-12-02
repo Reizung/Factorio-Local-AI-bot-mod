@@ -2,6 +2,8 @@
 -- Strictly NO mutable file-local state in this module.
 
 local state = require("scripts.state")
+local research = require("scripts.research")
+local maintenance = require("scripts.maintenance")
 
 local factory = {}
 
@@ -322,6 +324,8 @@ function factory.get_summary(params)
     nearest_resources = nearest_resources,
     nearest_water = factory.find_nearest_water(surface, ref_pos),
     entity_counts = factory.get_entity_counts(surface, force),
+    research = research.get_summary(surface, force),
+    maintenance = maintenance.get_summary(surface, force, ref_pos, 64),
   }
 end
 

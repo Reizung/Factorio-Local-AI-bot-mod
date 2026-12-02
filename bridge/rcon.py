@@ -6,6 +6,7 @@ import itertools
 import json
 import socket
 import struct
+import threading
 from typing import Any
 
 
@@ -41,6 +42,7 @@ class RconClient:
         self.auto_reconnect = bool(auto_reconnect)
         self._sock: socket.socket | None = None
         self._id_counter = itertools.count(1)
+        self._lock = threading.RLock()
 
     def is_connected(self) -> bool:
         """Return True if a TCP socket is currently held open."""
@@ -55,23 +57,25 @@ class RconClient:
 
     def connect(self) -> None:
         """Open TCP socket and authenticate against the RCON server."""
-        self.close()
-        sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
-        sock.settimeout(self.timeout)
-        self._sock = sock
-        try:
-            self._authenticate()
-        except Exception:
+        with self._lock:
             self.close()
-            raise
+            sock = socket.create_connection((self.host, self.port), timeout=self.timeout)
+            sock.settimeout(self.timeout)
+            self._sock = sock
+            try:
+                self._authenticate()
+            except Exception:
+                self.close()
+                raise
 
     def close(self) -> None:
         """Close the RCON TCP socket if open."""
-        if self._sock is not None:
-            try:
-                self._sock.close()
-            finally:
-                self._sock = None
+        with self._lock:
+            if self._sock is not None:
+                try:
+                    self._sock.close()
+                finally:
+                    self._sock = None
 
     def _next_id(self) -> int:
         req_id = next(self._id_counter)
@@ -155,35 +159,37 @@ class RconClient:
 
     def execute(self, command: str) -> str:
         """Execute a console/RCON command and return the raw string response."""
-        if not self.auto_reconnect:
-            return self._execute_once(command)
+        with self._lock:
+            if not self.auto_reconnect:
+                return self._execute_once(command)
 
-        if self._sock is None:
-            self.connect()
-        try:
-            return self._execute_once(command)
-        except (OSError, RconError) as exc:
-            if isinstance(exc, RconAuthError):
-                raise
-            self.connect()
-            return self._execute_once(command)
+            if self._sock is None:
+                self.connect()
+            try:
+                return self._execute_once(command)
+            except (OSError, RconError) as exc:
+                if isinstance(exc, RconAuthError):
+                    raise
+                self.connect()
+                return self._execute_once(command)
 
     def execute_json(self, command: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """Execute a mod JSON RCON command and decode its JSON object response."""
-        base_cmd = command.lstrip("/")
-        if payload is None:
-            full_cmd = f"/{base_cmd}"
-        else:
-            serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True)
-            full_cmd = f"/{base_cmd} {serialized}"
+        with self._lock:
+            base_cmd = command.lstrip("/")
+            if payload is None:
+                full_cmd = f"/{base_cmd}"
+            else:
+                serialized = json.dumps(payload, separators=(",", ":"), sort_keys=True)
+                full_cmd = f"/{base_cmd} {serialized}"
 
-        raw = self.execute(full_cmd).strip()
-        if not raw:
-            raise RconError(f"Empty RCON response for command {full_cmd!r}")
-        try:
-            decoded = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise RconError(f"Invalid JSON from {full_cmd!r}: {raw!r}") from exc
-        if not isinstance(decoded, dict):
-            raise RconError(f"Expected JSON object from {full_cmd!r}, got {type(decoded).__name__}: {raw!r}")
-        return decoded
+            raw = self.execute(full_cmd).strip()
+            if not raw:
+                raise RconError(f"Empty RCON response for command {full_cmd!r}")
+            try:
+                decoded = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RconError(f"Invalid JSON from {full_cmd!r}: {raw!r}") from exc
+            if not isinstance(decoded, dict):
+                raise RconError(f"Expected JSON object from {full_cmd!r}, got {type(decoded).__name__}: {raw!r}")
+            return decoded

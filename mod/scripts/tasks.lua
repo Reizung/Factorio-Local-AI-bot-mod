@@ -10,8 +10,18 @@ local combat = require("scripts.combat")
 local supply = require("scripts.supply")
 local planner = require("scripts.planner")
 local coord = require("scripts.coord")
+local landmarks = require("scripts.landmarks")
+local routing = require("scripts.routing")
+local maintenance = require("scripts.maintenance")
+local research = require("scripts.research")
 
 local tasks = {}
+
+local ROUTE_PLANNERS = {
+  connect_belts = routing.plan_belts,
+  extend_power = routing.plan_power,
+  connect_pipes = routing.plan_pipes,
+}
 
 local RESOURCE_SEARCH_RADII = { 16, 48, 128 }
 local MAX_MINE_EXCLUDES = 6
@@ -484,6 +494,19 @@ local function tick_place_entity(bot, task)
   })
 end
 
+local function sort_obstacles(list)
+  table.sort(list, function(a, b)
+    if a.position.x ~= b.position.x then
+      return a.position.x < b.position.x
+    end
+    if a.position.y ~= b.position.y then
+      return a.position.y < b.position.y
+    end
+    return (a.unit_number or 0) < (b.unit_number or 0)
+  end)
+  return list
+end
+
 local function collect_module_obstacles(surface, bounds)
   local area = {
     { bounds.min_x - 2, bounds.min_y - 2 },
@@ -502,16 +525,32 @@ local function collect_module_obstacles(surface, bounds)
       end
     end
   end
-  table.sort(list, function(a, b)
-    if a.position.x ~= b.position.x then
-      return a.position.x < b.position.x
+  return sort_obstacles(list)
+end
+
+local function collect_narrow_obstacles(surface, entities)
+  local seen = {}
+  local list = {}
+  for _, spec in ipairs(entities or {}) do
+    local candidates = surface.find_entities_filtered({
+      position = spec.position,
+      radius = 1.2,
+      type = { "tree", "simple-entity" },
+    })
+    for _, ent in ipairs(candidates) do
+      if ent.valid then
+        local mp = ent.prototype.mineable_properties
+        if mp and mp.minable then
+          local key = ent.unit_number or pos_key(ent.position)
+          if not seen[key] then
+            seen[key] = true
+            list[#list + 1] = ent
+          end
+        end
+      end
     end
-    if a.position.y ~= b.position.y then
-      return a.position.y < b.position.y
-    end
-    return (a.unit_number or 0) < (b.unit_number or 0)
-  end)
-  return list
+  end
+  return sort_obstacles(list)
 end
 
 local function validate_mine_resource(_bot, p)
@@ -578,7 +617,11 @@ local function init_build_module_world(bot, task)
   local force = bot.entity.force
   local plan = task.params.plan
 
-  task.state.obstacles = collect_module_obstacles(surface, plan.bounds)
+  if plan.narrow_clear then
+    task.state.obstacles = collect_narrow_obstacles(surface, plan.entities)
+  else
+    task.state.obstacles = collect_module_obstacles(surface, plan.bounds)
+  end
   task.state.obstacle_idx = 1
 
   local queue = {}
@@ -799,7 +842,7 @@ local function tick_build_or_resume(bot, task, is_resume)
     end
   end
 
-  if ((game.tick + (bot.unit_number or 0)) % 120) == 0 and task.state.origin then
+  if ((game.tick + (bot.unit_number or 0)) % 120) == 0 and task.state.origin and not task.state.skip_zone_reserve then
     coord.reserve_zone(bot, "build", task.state.origin, 8, task.state.module_type)
   end
 
@@ -856,12 +899,50 @@ local function tick_build_or_resume(bot, task, is_resume)
     local missing_keys = state.sorted_keys(remaining_missing)
     if #missing_keys == 0 then
       bot.build_queue = {}
+      local lm_cfg = task.state.auto_landmark
+      local saved_lm_name = nil
+      if type(lm_cfg) == "table" and type(lm_cfg.name) == "string" and lm_cfg.name ~= "" and task.state.origin then
+        local lm_res = landmarks.set(bot, {
+          landmark_name = lm_cfg.name,
+          x = task.state.origin.x,
+          y = task.state.origin.y,
+          kind = lm_cfg.kind or "mine",
+          issued_by = task.issued_by,
+        })
+        if lm_res and lm_res.ok then
+          saved_lm_name = lm_cfg.name
+        end
+      end
+
+      local want_post_turrets = (task.state.post_load_turrets == true)
+      local t_count = task.state.turret_count or 2
+      local d_rad = task.state.defense_radius or 24
+      local d_center = task.state.defense_center or task.state.origin
+      local t_sup = task.state.auto_supply
+      local t_by = task.issued_by
+
       finish_task(bot, "completed", nil, {
         module_type = task.state.module_type,
         built = task.state.built_count,
         supply_steps = task.state.supply_steps or 0,
         origin = state.round_pos(task.state.origin),
+        landmark = saved_lm_name,
+        resource = task.state.resource,
+        tiers = task.state.tiers,
       })
+
+      if want_post_turrets and bot.mode ~= "stopped" and d_center then
+        tasks.enqueue(bot, "fortify_area", {
+          x = d_center.x,
+          y = d_center.y,
+          radius = d_rad,
+          turret_count = t_count,
+          ammo_per_turret = 15,
+          auto_supply = t_sup,
+          issued_by = t_by,
+          keep_queue = true,
+        })
+      end
       return
     end
 
@@ -1512,6 +1593,254 @@ local function tick_guard_player(bot, task)
   step_follow_player_movement(bot, task, player, task.params.distance)
 end
 
+local function advance_patrol_waypoint(bot, task, finish_fn)
+  local tp = task.params
+  local ts = task.state
+  local nxt = (ts.wp_idx or 1) + 1
+  if nxt > #tp.waypoints then
+    nxt = 1
+    ts.completed_loops = (ts.completed_loops or 0) + 1
+    if tp.loops > 0 and ts.completed_loops >= tp.loops then
+      finish_fn(bot, "completed", nil, {
+        loops = ts.completed_loops,
+        kills = ts.kills or 0,
+        repaired = ts.repaired_count or 0,
+        ammo_loaded = ts.ammo_loaded or 0,
+      })
+      return true
+    end
+  end
+  ts.wp_idx = nxt
+  ts.arrived = false
+  ts.arrived_tick = nil
+  ts.service_skips = {}
+  return false
+end
+
+local function tick_patrol_landmarks(bot, task)
+  local entity = bot.entity
+  if entity.vehicle ~= nil then
+    finish_task(bot, "failed", "bot_in_vehicle")
+    return
+  end
+
+  local wp = task.params.waypoints[task.state.wp_idx or 1]
+  if not wp or not wp.position then
+    finish_task(bot, "failed", "missing_waypoint")
+    return
+  end
+
+  local prev = task.state.target_entity
+  if prev ~= nil and not prev.valid then
+    task.state.kills = (task.state.kills or 0) + 1
+    task.state.target_entity = nil
+    prev = nil
+  elseif prev and prev.valid and movement.dist(prev.position, entity.position) > task.params.radius + 16 then
+    prev = nil
+    task.state.target_entity = nil
+  end
+
+  local enemy = prev
+  if not (enemy and enemy.valid) or ((game.tick + (bot.unit_number or 0)) % 8) == 0 then
+    enemy = combat.find_nearest_threat(entity, entity.position, task.params.radius)
+    task.state.target_entity = enemy
+  end
+
+  if enemy and enemy.valid then
+    task.state.arrived = false
+    task.state.arrived_tick = nil
+    combat.engage_target(bot, enemy, wp.position, task.params.radius + 12)
+    return
+  end
+
+  combat.stop_shooting(bot)
+  combat.maybe_heal(bot)
+
+  if not task.state.arrived then
+    if movement.dist(entity.position, wp.position) > 3.0 then
+      local st, _reason = movement.step(bot, wp.position, 2.0)
+      if st == "failed" then
+        advance_patrol_waypoint(bot, task, finish_task)
+      end
+      return
+    end
+    movement.clear(bot)
+    task.state.arrived = true
+    task.state.arrived_tick = game.tick
+    task.state.service_skips = {}
+  end
+
+  if task.params.service_area then
+    if maintenance.tick_quick_area_service(
+      bot,
+      wp.position,
+      task.params.radius,
+      task.state,
+      task.params.ammo_per_turret
+    ) then
+      return
+    end
+  end
+
+  if (game.tick - (task.state.arrived_tick or game.tick)) < task.params.dwell_ticks then
+    return
+  end
+
+  advance_patrol_waypoint(bot, task, finish_task)
+end
+
+local function locate_bot_corpse(bot)
+  if bot.corpse and bot.corpse.entity and bot.corpse.entity.valid then
+    return bot.corpse.entity
+  end
+  if not (bot.entity and bot.entity.valid) then
+    return nil
+  end
+  local corpses = bot.entity.surface.find_entities_filtered({
+    name = "character-corpse",
+    position = bot.entity.position,
+    radius = 96,
+  })
+  local best = nil
+  local best_d2 = math.huge
+  for _, c in ipairs(corpses) do
+    if c.valid then
+      local dx = c.position.x - bot.entity.position.x
+      local dy = c.position.y - bot.entity.position.y
+      local d2 = dx * dx + dy * dy
+      if d2 < best_d2 then
+        best = c
+        best_d2 = d2
+      end
+    end
+  end
+  return best
+end
+
+local function transfer_corpse_stack_to_main(main_inv, src_stack)
+  if not (main_inv and main_inv.valid and src_stack and src_stack.valid_for_read) then
+    return 0
+  end
+  local want_name = src_stack.name
+  local want_count = src_stack.count or 0
+  if want_count <= 0 then
+    return 0
+  end
+
+  for i = 1, #main_inv do
+    local dst = main_inv[i]
+    if not dst.valid_for_read then
+      local ok_set = pcall(function()
+        dst.set_stack(src_stack)
+      end)
+      if ok_set and dst.valid_for_read then
+        src_stack.clear()
+        return want_count
+      end
+      break
+    end
+  end
+
+  local inserted = main_inv.insert({ name = want_name, count = want_count })
+  if inserted > 0 then
+    if inserted >= want_count then
+      src_stack.clear()
+    else
+      src_stack.count = want_count - inserted
+    end
+  end
+  return inserted
+end
+
+local function tick_recover_corpse(bot, task)
+  local entity = bot.entity
+  if entity.vehicle ~= nil then
+    finish_task(bot, "failed", "bot_in_vehicle")
+    return
+  end
+
+  local corpse = locate_bot_corpse(bot)
+  if not (corpse and corpse.valid) then
+    if bot.corpse and bot.corpse.map_tag and bot.corpse.map_tag.valid then
+      bot.corpse.map_tag.destroy()
+    end
+    bot.corpse = nil
+    finish_task(bot, "completed", nil, { items_recovered = 0, already_looted = true })
+    return
+  end
+
+  if bot.corpse then
+    bot.corpse.entity = corpse
+    bot.corpse.position = state.round_pos(corpse.position)
+  end
+
+  if (game.tick - (task.state.last_threat_check or -100)) >= 15 then
+    task.state.last_threat_check = game.tick
+    local cinfo = combat.get_combat_info(bot)
+    local near_enemy = combat.find_nearest_threat(entity, corpse.position, 16)
+    task.state.waiting_enemies = (near_enemy ~= nil and near_enemy.valid and (cinfo.ammo_count or 0) <= 0)
+  end
+
+  if task.state.waiting_enemies then
+    local d = movement.dist(entity.position, corpse.position)
+    if d < 22 then
+      local dx = entity.position.x - corpse.position.x
+      local dy = entity.position.y - corpse.position.y
+      local len = math.sqrt(dx * dx + dy * dy)
+      if len < 0.01 then
+        dx, dy, len = 1, 0, 1
+      end
+      local retreat_pos = {
+        x = corpse.position.x + (dx / len) * 24,
+        y = corpse.position.y + (dy / len) * 24,
+      }
+      movement.step(bot, retreat_pos, 2.0)
+    else
+      movement.clear(bot)
+    end
+    if (game.tick - (task.state.started_tick or game.tick)) >= (task.params.wait_ticks or 1800) then
+      finish_task(bot, "completed_partial", "corpse_guarded_by_enemies")
+    end
+    return
+  end
+
+  if movement.dist(entity.position, corpse.position) > 3.5 then
+    local st, reason = movement.step(bot, corpse.position, 2.5)
+    if st == "failed" then
+      finish_task(bot, "failed", reason or "path_failed")
+    end
+    return
+  end
+
+  movement.clear(bot)
+  local corpse_inv = corpse.get_inventory(defines.inventory.character_corpse)
+  local main_inv = entity.get_main_inventory()
+  local recovered = 0
+  if corpse_inv and corpse_inv.valid and main_inv and main_inv.valid then
+    for i = 1, #corpse_inv do
+      local st = corpse_inv[i]
+      if st and st.valid_for_read then
+        recovered = recovered + transfer_corpse_stack_to_main(main_inv, st)
+      end
+    end
+  end
+
+  combat.equip_best_gear(bot)
+
+  if not (corpse_inv and corpse_inv.valid) or corpse_inv.is_empty() then
+    if corpse.valid then
+      corpse.destroy()
+    end
+    if bot.corpse and bot.corpse.map_tag and bot.corpse.map_tag.valid then
+      bot.corpse.map_tag.destroy()
+    end
+    bot.corpse = nil
+    finish_task(bot, "completed", nil, { items_recovered = recovered })
+  else
+    finish_task(bot, "completed_partial", "inventory_full", { items_recovered = recovered })
+  end
+end
+
 local TICK_HANDLERS = {
   move_to = tick_move_to,
   follow_player = tick_follow_player,
@@ -1534,11 +1863,65 @@ local TICK_HANDLERS = {
   refuel_machines = function(bot, task)
     supply.tick_refuel_machines(bot, task, finish_task)
   end,
+  dump_excess = function(bot, task)
+    supply.tick_dump_excess(bot, task, finish_task)
+  end,
   resume_ghosts = tick_resume_ghosts,
+  connect_belts = tick_build_module,
+  extend_power = tick_build_module,
+  connect_pipes = tick_build_module,
+  repair_and_rebuild = function(bot, task)
+    maintenance.tick_repair_and_rebuild(bot, task, finish_task)
+  end,
+  fortify_area = function(bot, task)
+    maintenance.tick_fortify_area(bot, task, finish_task)
+  end,
+  upgrade_area = function(bot, task)
+    maintenance.tick_upgrade_area(bot, task, finish_task)
+  end,
+  patrol_landmarks = tick_patrol_landmarks,
+  recover_corpse = tick_recover_corpse,
+  supply_labs = function(bot, task)
+    research.tick_supply_labs(bot, task, finish_task)
+  end,
   fulfill_request = function(bot, task)
     coord.tick_fulfill_request(bot, task, finish_task)
   end,
 }
+
+local function make_build_task_state(plan, p, skip_zone_reserve)
+  local auto_supply = (p.auto_supply ~= false)
+  local auto_request = (p.auto_request ~= false)
+  local supply_radius = math.min(math.max(tonumber(p.supply_radius) or 64, 16), 128)
+  return {
+    initialized = false,
+    phase = "clear",
+    obstacles = {},
+    obstacle_idx = 1,
+    build_idx = 1,
+    built_count = 0,
+    missing_items = {},
+    crafting_item = nil,
+    step_away_target = nil,
+    module_type = plan.module_type,
+    origin = plan.origin,
+    auto_supply = auto_supply,
+    auto_request = auto_request,
+    supply_radius = supply_radius,
+    skip_zone_reserve = (skip_zone_reserve == true),
+    sub_task = nil,
+    supply_failed = {},
+    supply_steps = 0,
+    made_build_progress = false,
+    auto_landmark = plan.auto_landmark,
+    post_load_turrets = (plan.post_load_turrets == true),
+    turret_count = plan.turret_count,
+    defense_radius = plan.defense_radius,
+    defense_center = plan.defense_center or plan.origin,
+    tiers = plan.tiers,
+    resource = plan.resource,
+  }
+end
 
 --- Enqueue or start a validated task on a bot.
 function tasks.enqueue(bot, task_type, params)
@@ -1558,6 +1941,12 @@ function tasks.enqueue(bot, task_type, params)
 
   if task_type == "move_to" then
     local goal = parse_position(p)
+    if not goal then
+      local lm_ref = p.landmark or p.anchor or p.target
+      if type(lm_ref) == "string" and lm_ref ~= "" then
+        goal = landmarks.resolve_point(bot, lm_ref)
+      end
+    end
     if not goal then
       return { ok = false, error = "invalid_position" }
     end
@@ -1704,30 +2093,84 @@ function tasks.enqueue(bot, task_type, params)
         }
       end
     end
-    local auto_supply = (p.auto_supply ~= false)
-    local auto_request = (p.auto_request ~= false)
-    local supply_radius = math.min(math.max(tonumber(p.supply_radius) or 64, 16), 128)
     task_params = { plan = plan }
-    task_state = {
-      initialized = false,
-      phase = "clear",
-      obstacles = {},
-      obstacle_idx = 1,
-      build_idx = 1,
-      built_count = 0,
-      missing_items = {},
-      crafting_item = nil,
-      step_away_target = nil,
-      module_type = plan.module_type,
-      origin = plan.origin,
-      auto_supply = auto_supply,
-      auto_request = auto_request,
-      supply_radius = supply_radius,
-      sub_task = nil,
-      supply_failed = {},
-      supply_steps = 0,
-      made_build_progress = false,
-    }
+    task_state = make_build_task_state(plan, p, false)
+
+  elseif ROUTE_PLANNERS[task_type] then
+    if not p.queue and bot.entity.vehicle ~= nil then
+      return { ok = false, error = "bot_in_vehicle" }
+    end
+    local plan = ROUTE_PLANNERS[task_type](bot, p)
+    if not plan.ok then
+      return plan
+    end
+    if #(plan.entities or {}) == 0 and not p.queue then
+      cancel_active_work(bot)
+      if not p.keep_queue then
+        bot.task_queue = {}
+      end
+      local done_id = storage.next_task_id
+      storage.next_task_id = done_id + 1
+      bot.last_task_result = {
+        task_id = done_id,
+        type = task_type,
+        status = "completed",
+        tick = game.tick,
+        details = { module_type = plan.module_type, built = 0, already_connected = true },
+      }
+      return {
+        ok = true,
+        bot_id = bot.id,
+        task_id = done_id,
+        task_type = task_type,
+        module_type = plan.module_type,
+        entity_count = 0,
+        already_connected = true,
+        tick = game.tick,
+      }
+    end
+    task_params = { plan = plan }
+    task_state = make_build_task_state(plan, p, true)
+
+  elseif task_type == "repair_and_rebuild" then
+    local p_copy = {}
+    for k, v in pairs(p) do p_copy[k] = v end
+    if type(p_copy.x) ~= "number" and type(p_copy.landmark or p_copy.anchor) == "string" then
+      local pt = landmarks.resolve_point(bot, p_copy.landmark or p_copy.anchor)
+      if pt then
+        p_copy.x, p_copy.y = pt.x, pt.y
+      end
+    end
+    local tp, ts, err = maintenance.validate_repair_and_rebuild(bot, p_copy)
+    if err then
+      return err
+    end
+    task_params = tp
+    task_state = ts
+
+  elseif task_type == "fortify_area" then
+    local p_copy = {}
+    for k, v in pairs(p) do p_copy[k] = v end
+    if type(p_copy.x) ~= "number" and type(p_copy.landmark or p_copy.anchor) == "string" then
+      local pt = landmarks.resolve_point(bot, p_copy.landmark or p_copy.anchor)
+      if pt then
+        p_copy.x, p_copy.y = pt.x, pt.y
+      end
+    end
+    local tp, ts, err = maintenance.validate_fortify_area(bot, p_copy)
+    if err then
+      return err
+    end
+    task_params = tp
+    task_state = ts
+
+  elseif task_type == "supply_labs" then
+    local tp, ts, err = research.validate_supply_labs(bot, p)
+    if err then
+      return err
+    end
+    task_params = tp
+    task_state = ts
 
   elseif task_type == "resume_ghosts" then
     if not p.queue and bot.entity.vehicle ~= nil then
@@ -1872,6 +2315,105 @@ function tasks.enqueue(bot, task_type, params)
     task_params = tp
     task_state = ts
 
+  elseif task_type == "dump_excess" then
+    local tp, ts, err = supply.validate_dump_excess(bot, p)
+    if err then
+      return err
+    end
+    task_params = tp
+    task_state = ts
+
+  elseif task_type == "upgrade_area" then
+    local p_copy = {}
+    for k, v in pairs(p) do p_copy[k] = v end
+    if type(p_copy.x) ~= "number" and type(p_copy.landmark or p_copy.anchor) == "string" then
+      local pt = landmarks.resolve_point(bot, p_copy.landmark or p_copy.anchor)
+      if pt then
+        p_copy.x, p_copy.y = pt.x, pt.y
+      end
+    end
+    local tp, ts, err = maintenance.validate_upgrade_area(bot, p_copy)
+    if err then
+      return err
+    end
+    task_params = tp
+    task_state = ts
+
+  elseif task_type == "patrol_landmarks" then
+    if not p.queue and bot.entity.vehicle ~= nil then
+      return { ok = false, error = "bot_in_vehicle" }
+    end
+    local waypoints = {}
+    if type(p.landmarks) == "table" and #p.landmarks > 0 then
+      for _, spec in ipairs(p.landmarks) do
+        local pt = landmarks.resolve_point(bot, spec)
+        if pt then
+          local label = (type(spec) == "string" and spec ~= "")
+            and spec
+            or string.format("%.0f,%.0f", pt.x, pt.y)
+          waypoints[#waypoints + 1] = { name = label, position = pt }
+        end
+      end
+    else
+      local defense_wps = {}
+      local all_wps = {}
+      for _, lid in ipairs(state.sorted_keys(storage.landmarks or {})) do
+        local entry = storage.landmarks[lid]
+        if entry and entry.position and (not bot.surface_name or entry.surface == bot.surface_name) then
+          local wp = { name = entry.name or lid, position = { x = entry.position.x, y = entry.position.y } }
+          all_wps[#all_wps + 1] = wp
+          if entry.kind == "defense" then
+            defense_wps[#defense_wps + 1] = wp
+          end
+        end
+      end
+      waypoints = (#defense_wps > 0) and defense_wps or all_wps
+    end
+    if #waypoints == 0 then
+      return { ok = false, error = "no_patrol_waypoints" }
+    end
+    local radius = math.min(math.max(tonumber(p.radius) or 20, 6), 48)
+    local dwell_ticks = math.min(math.max(math.floor(tonumber(p.dwell_ticks) or 120), 10), 1800)
+    local ammo_per_turret = math.min(math.max(math.floor(tonumber(p.ammo_per_turret) or 15), 1), 100)
+    local loops = math.max(math.floor(tonumber(p.loops) or 0), 0)
+    task_params = {
+      waypoints = waypoints,
+      radius = radius,
+      dwell_ticks = dwell_ticks,
+      ammo_per_turret = ammo_per_turret,
+      loops = loops,
+      service_area = (p.service_area ~= false),
+    }
+    task_state = {
+      wp_idx = 1,
+      arrived = false,
+      arrived_tick = nil,
+      completed_loops = 0,
+      kills = 0,
+      repaired_count = 0,
+      ammo_loaded = 0,
+      target_entity = nil,
+      service_skips = {},
+      next_repair_tick = 0,
+    }
+
+  elseif task_type == "recover_corpse" then
+    if not p.queue and bot.entity.vehicle ~= nil then
+      return { ok = false, error = "bot_in_vehicle" }
+    end
+    if not p.queue and locate_bot_corpse(bot) == nil then
+      return { ok = false, error = "no_corpse_found" }
+    end
+    local wait_ticks = math.min(math.max(math.floor(tonumber(p.wait_ticks) or 1800), 60), 7200)
+    task_params = {
+      wait_ticks = wait_ticks,
+    }
+    task_state = {
+      started_tick = game.tick,
+      last_threat_check = -100,
+      waiting_enemies = false,
+    }
+
   elseif task_type == "fulfill_request" then
     local tp, ts, err = coord.validate_fulfill_request(bot, p)
     if err then
@@ -1882,19 +2424,10 @@ function tasks.enqueue(bot, task_type, params)
 
   elseif task_type == "defend_area" then
     local anchor_pos = parse_position(p)
-    if not anchor_pos and type(p.anchor) == "table" then
+    if not anchor_pos and type(p.landmark or p.anchor) == "string" and (p.landmark or p.anchor) ~= "" then
+      anchor_pos = landmarks.resolve_point(bot, p.landmark or p.anchor)
+    elseif not anchor_pos and type(p.anchor) == "table" then
       anchor_pos = parse_position(p.anchor)
-    elseif not anchor_pos and type(p.anchor) == "string" then
-      local raw_a = p.anchor:match("^%s*(.-)%s*$")
-      local low_a = string.lower(raw_a)
-      if low_a == "near_player" or low_a:sub(1, 12) == "near_player:" then
-        local pname = (low_a:sub(1, 12) == "near_player:") and raw_a:sub(13) or nil
-        local pl = vehicles.find_player(pname)
-        if pl and pl.valid and pl.connected then
-          local ppos = (pl.character and pl.character.valid) and pl.character.position or pl.position
-          anchor_pos = { x = ppos.x, y = ppos.y }
-        end
-      end
     end
     if not anchor_pos then
       anchor_pos = { x = bot.entity.position.x, y = bot.entity.position.y }
@@ -1968,6 +2501,8 @@ function tasks.enqueue(bot, task_type, params)
     if task_type == "build_module" then
       init_build_module_world(bot, task)
       coord.reserve_zone(bot, "build", task_state.origin, 8, task_state.module_type)
+    elseif ROUTE_PLANNERS[task_type] then
+      init_build_module_world(bot, task)
     elseif task_type == "resume_ghosts" then
       coord.reserve_zone(bot, "build", task_state.origin, 8, task_state.module_type)
     end
@@ -1981,11 +2516,14 @@ function tasks.enqueue(bot, task_type, params)
     queued = queued,
     tick = game.tick,
   }
-  if task_type == "build_module" then
+  if task_type == "build_module" or ROUTE_PLANNERS[task_type] then
     res.module_type = task_params.plan.module_type
     res.origin = state.round_pos(task_params.plan.origin)
     res.entity_count = #task_params.plan.entities
     res.required_items = task_params.plan.required_items
+    res.resource = task_params.plan.resource
+    res.tiers = task_params.plan.tiers
+    res.landmark = task_params.plan.auto_landmark and task_params.plan.auto_landmark.name or nil
   end
   return res
 end
@@ -2017,7 +2555,7 @@ function tasks.on_tick()
       local post_task = bot.active_task
       local post_type = post_task and post_task.type or nil
       if bot.mode ~= "stopped" and bot.entity and bot.entity.valid
-        and post_type ~= "defend_area" and post_type ~= "guard_player"
+        and post_type ~= "defend_area" and post_type ~= "guard_player" and post_type ~= "patrol_landmarks"
       then
         combat.tick_self_defense(bot)
       end
