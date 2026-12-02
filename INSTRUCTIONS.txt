@@ -1,0 +1,191 @@
+========================================================================
+FACTORIO 2.1 AI COMPANION (v1.0.0) - USER INSTRUCTIONS
+========================================================================
+
+Welcome! This project adds one or more AI-controlled companion engineers
+(character entities) to Factorio 2.1 that speak in chat, build factory
+modules autonomously, gather and smelt materials, ride along in vehicles,
+shoot nearby biters, and coordinate as a multi-bot team via your local
+Ollama model.
+
+The mod is 100% multiplayer-safe and requires only the base Factorio 2.1
+game (no expansions required).
+
+------------------------------------------------------------------------
+1. PACKAGE CONTENTS
+------------------------------------------------------------------------
+  * ai-companion_1.0.0.zip         - Ready-to-use Factorio mod archive
+                                     (copy directly into Factorio mods/).
+  * bridge/                        - External Python RCON + Ollama bridge.
+  * scripts/start_local_server.py  - Helper script to launch Factorio 2.1
+                                     as a local server with RCON enabled.
+  * .env.example                   - Configuration template (copy to .env).
+  * README.md                      - Technical overview & test guide.
+  * INSTRUCTIONS.txt               - This setup & command guide.
+
+------------------------------------------------------------------------
+2. PREREQUISITES
+------------------------------------------------------------------------
+  1. Factorio 2.1 (base game, e.g. via Steam or standalone).
+  2. Python 3.10 or newer (uses standard library only — no pip packages
+     required!).
+  3. Ollama installed and running locally (http://localhost:11434) with
+     a tool-capable model, for example:
+       ollama pull gemma4:12b
+
+------------------------------------------------------------------------
+3. STEP-BY-STEP SETUP
+------------------------------------------------------------------------
+
+STEP A - INSTALL THE MOD IN FACTORIO
+  Copy "ai-companion_1.0.0.zip" into Factorio's mods directory:
+    - Linux:   ~/.factorio/mods/
+    - Windows: %APPDATA%\Factorio\mods\
+    - macOS:   ~/Library/Application Support/factorio/mods/
+
+  (Do NOT unzip ai-companion_1.0.0.zip — Factorio loads zipped mods
+  directly! Enable "base" + "ai-companion" in the in-game Mods menu.)
+
+STEP B - CONFIGURE .env
+  Copy ".env.example" to ".env" in the project root directory:
+    - Linux / macOS: cp .env.example .env
+    - Windows:       copy .env.example .env
+
+  Open ".env" and review the main settings:
+    OLLAMA_MODEL=gemma4:12b
+    BOT_SPAWNS=Ada:builder,Bob:miner,Rex:defender
+    RCON_PORT=27015
+    RCON_PASSWORD=testpass
+
+  Speed vs. reasoning tips:
+    OLLAMA_THINK=false                -> Base think default (fallback)
+    OLLAMA_CHAT_THINK=false           -> Fast direct chat responses
+    OLLAMA_AUTONOMOUS_THINK=true      -> Step-by-step reasoning during
+    OLLAMA_AUTONOMOUS_NUM_PREDICT=1536   autonomous/event planning turns
+
+  (For maximum reasoning on every turn, set OLLAMA_THINK=true,
+  OLLAMA_CHAT_THINK=true, OLLAMA_AUTONOMOUS_THINK=true, and
+  OLLAMA_AUTONOMOUS_NUM_PREDICT=0 with OLLAMA_TIMEOUT=120.)
+
+STEP C - START A LOCAL DEDICATED SERVER (REQUIRED FOR RCON)
+  Factorio only opens its RCON TCP listener when running a headless or
+  dedicated server (--start-server), not via GUI "Singleplayer" or
+  "Host game".
+
+  Open Terminal 1 in the project folder and run:
+    python3 scripts/start_local_server.py
+
+  Want to load an existing save file instead of generating a new map?
+    python3 scripts/start_local_server.py --save ~/.factorio/saves/your-world.zip
+
+STEP D - START THE AI BRIDGE
+  Open Terminal 2 in the project folder and run:
+    python3 -m bridge
+
+  Or override bot spawns directly on the command line:
+    python3 -m bridge --spawn Ada:builder --spawn Cara:logistics --spawn Rex:defender
+
+STEP E - JOIN FROM FACTORIO AND PLAY
+  1. Launch Factorio as usual (e.g. from Steam).
+  2. Click: Multiplayer -> Connect to address.
+  3. Enter: 127.0.0.1  (default port 34197) and click Connect.
+  4. Press TAB / ENTER to open chat and talk to your companions!
+
+------------------------------------------------------------------------
+4. CHAT COMMANDS & EXAMPLES
+------------------------------------------------------------------------
+Bots ignore casual player-to-player chat. Address a bot by name or
+@name (or @all to command every active bot at once):
+
+MOVEMENT & VEHICLES
+  @Ada come here                     - Runs to your current position.
+  @Ada follow me                     - Follows you and automatically hops
+                                       into free passenger seats in your
+                                       car/tank/spidertron (and exits
+                                       when you exit).
+  @Ada enter vehicle                 - Boards your or the nearest vehicle.
+  @Ada exit vehicle                  - Exits the current vehicle safely.
+
+AUTONOMOUS FACTORY BUILDING
+  @Ada build module smelting_column 2
+                                     - Plans, clears trees/rocks, and
+                                       builds a smelting column. With
+                                       auto_supply enabled, missing items
+                                       are fetched/smelted/mined/crafted
+                                       automatically!
+  @Ada build module electric_miner_row 3
+  @Ada build module steam_power_block 1
+  @Ada build module assembler_line 2 recipe=iron-gear-wheel
+  @Ada finish blueprints here        - Scans player-placed blueprint
+                                       ghosts near you and builds them.
+  @Ada what is missing here          - Analyzes the bill of materials (BOM)
+                                       missing for nearby blueprints.
+
+MATERIALS, CHESTS, BELTS & FURNACES
+  @Ada scan chests                   - Inspects items in nearby chests,
+                                       belts, machines, and on the ground.
+  @Ada fetch 20 iron-plate           - Automatically gathers items from
+                                       chests, furnace/assembler outputs,
+                                       belts, and ground drops.
+  @Ada smelt 10 copper-plate         - Loads ore and fuel into furnaces
+                                       and collects finished plates.
+  @Ada refuel machines               - Refuels nearby burner drills,
+                                       furnaces, boilers, etc.
+
+COMBAT, DEFENSE & MODDED WEAPONS
+  (Drop gear with Z, or place weapons/ammo/armor in a chest beside you)
+  @Rex pickup items                  - Picks up nearby ground items and
+                                       equips the best armor, weapon, and
+                                       matching ammo automatically.
+  "Rex, check the chest next to me for a weapon and use it"
+                                     - Scans nearby chests dynamically
+                                       (also supports modded weapon names),
+                                       fetches the weapon + ammo, and
+                                       equips it!
+  @Rex switch to shotgun             - Switches the active weapon.
+  @Rex guard me                      - Follows and defends you (also
+                                       shoots biters from passenger seats).
+  @Rex defend the area               - Holds and clears enemies in a zone.
+  All active bots also return fire automatically when enemies get close,
+  kite out of melee range, and eat raw-fish when health drops below 65%.
+
+MULTI-BOT TEAM COORDINATION
+  @Ada request 20 iron-plate         - Posts a supply request to the shared
+                                       team logistics queue.
+  @Cara fulfill request              - Logistics bot picks up the requested
+                                       items and delivers them to Ada.
+  @Ada team status                   - Shows active bots, open/claimed
+                                       requests, and reserved build zones.
+
+MODES & EMERGENCY STOP
+  @all stop                          - IMMEDIATE STOP for all bots
+                                       (cancels movement, mining, building,
+                                       queues, and firing right away).
+  @Ada autonomous                    - Enables autonomous background mode.
+  @Ada manual                        - Restricts bot to chat orders only.
+
+------------------------------------------------------------------------
+5. TROUBLESHOOTING (FAQ)
+------------------------------------------------------------------------
+Q: The bridge fails with "ConnectionRefusedError: [Errno 111]".
+A: You likely started the game using Factorio's normal "Singleplayer"
+   or GUI "Host game" menu. Start the local server in Terminal 1 instead:
+     python3 scripts/start_local_server.py
+   and join 127.0.0.1 in Factorio Multiplayer!
+
+Q: I play multiplayer with friends — do my friends need Python or Ollama?
+A: NO! Only the host/server runs "python3 -m bridge" and Ollama. All
+   other players only need the Factorio mod (ai-companion_1.0.0.zip).
+
+Q: Can I disable autonomous background building?
+A: Yes! Tell the bot "@Ada manual" (or spawn with manual mode) so it
+   only acts on explicit chat commands.
+
+Q: How are weapons, armor, ammo, and items from other mods handled?
+A: Weapon, armor, ammo, chest, and smelting helpers read Factorio's
+   runtime prototypes dynamically. Ask the bot to scan nearby chests or
+   mention the weapon near you and it will resolve the prototype name
+   automatically.
+
+Have fun building the factory!
+========================================================================

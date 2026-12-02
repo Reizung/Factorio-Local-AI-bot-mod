@@ -1,0 +1,9 @@
+{
+  "name": "ai-companion",
+  "version": "1.0.0",
+  "title": "AI Companion",
+  "author": "reizung",
+  "factorio_version": "2.1",
+  "dependencies": ["base >= 2.1"],
+  "description": "Multiplayer-safe local AI-controlled character companion controlled via RCON and Ollama."
+}
