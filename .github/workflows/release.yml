@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release packages
+        run: python3 scripts/package_release.py
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          BUNDLE_ZIP=$(ls dist/factorio-ai-companion-*-complete.zip | head -n 1)
+          MOD_ZIP=$(ls dist/ai-companion_*.zip | head -n 1)
+          BUNDLE_NAME=$(basename "$BUNDLE_ZIP")
+          MOD_NAME=$(basename "$MOD_ZIP")
+
+          cat <<'EOF' | sed "s/__BUNDLE__/$BUNDLE_NAME/g; s/__MOD__/$MOD_NAME/g" > release_notes.md
+          Complete release bundle for **Factorio 2.1 AI Companion**.
+
+          ### Package Contents (`__BUNDLE__`)
+          - `__MOD__` — Factorio 2.1 Lua mod archive (copy into Factorio's `mods/` folder without unzipping)
+          - `bridge/` — External pure-stdlib Python 3 RCON + Ollama bridge
+          - `scripts/start_local_server.py` — Dedicated local server helper with RCON enabled
+          - `.env.example` — Environment configuration template
+          - `INSTRUCTIONS.txt` & `README.md` — Full setup guide and chat command reference
+          EOF
+
+          gh release create "$GITHUB_REF_NAME" \
+            "$BUNDLE_ZIP" \
+            --title "Factorio 2.1 AI Companion $GITHUB_REF_NAME" \
+            --notes-file release_notes.md
