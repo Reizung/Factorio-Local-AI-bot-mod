@@ -5,7 +5,7 @@ Multiplayer-safe AI engineer companions for **Factorio 2.1** (`base` game only, 
 Summon one or more named character companions (`Ada`, `Bob`, `Rex`, etc.) directly into your factory. Give orders in regular Factorio chat or let them plan, supply themselves, build factory blocks, fight biters, and coordinate deliveries as a team.
 
 ---
-
+Caution: EXTREMELY work in progress, Working in Antigravity to solve all kinds of issues, bugs, template positioning, logic etc. This is basically only a tech demo at this point. Bots will listen, will follow, and will defend, my testing has been done with Gemma 4 12B model running localy. Your results may vary using other Models or cloud models.
 ## Key Features
 
 - **Autonomous Modular Factory Building, Adaptive Mining Outposts & Routing:** Establish full mining outposts (`build_outpost` / `build_module="mining_outpost"`) directly on ore patches with adaptive rotation away from water/obstacles, optional smelting, output chests, perimeter turrets/walls, auto-saved landmarks, and automatic tier selection (`auto`: burner -> stone -> steel -> electric furnaces, fast/express belts, wooden/iron/steel chests). Also includes classic stamps (`burner_drill_furnace`, `electric_miner_row`, `smelting_column`, `assembler_line`, `steam_power_block`, with `output_chest=true`), `analyze_bom`, `resume_ghosts`, and A* grid routing (`connect_belts`, `extend_power`, `connect_pipes`).
